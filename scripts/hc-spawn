@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Start an interactive Claude or Codex terminal without changing live herd-spawn.
+
+Usage: hc-spawn [-H MACHINE] [-a claude|codex] [-l NAME] [-m MODEL]
+                [-e EFFORT] [-r SESSION] [-b] [--await] [--await-timeout SEC]
+                FOLDER [PROMPT]
+Folders on a remote machine are remote paths. No personal folder aliases.
+HC_CLAUDE_CMD and HC_CODEX_CMD override launch argv (shlex, never shell eval).
+Codex always uses --no-daemon, and --remote overrides are rejected.
+The default launchers retain each CLI's normal permission settings.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('-H', '--host')
+    p.add_argument('-a', '--agent', choices=('claude', 'codex'), default='claude')
+    p.add_argument('-l', '--label')
+    p.add_argument('-m', '--model')
+    p.add_argument('-e', '--effort', choices=('low', 'medium', 'high', 'xhigh', 'max', 'ultra'))
+    p.add_argument('-r', '--resume')
+    p.add_argument('-b', '--background', action='store_true', help='always starts in the background')
+    p.add_argument('--await', dest='await_result', action='store_true')
+    p.add_argument('--await-timeout', type=int, default=3600)
+    p.add_argument('folder')
+    p.add_argument('prompt', nargs='?')
+    a = p.parse_args()
+    if a.await_timeout <= 0:
+        p.error('--await-timeout must be positive')
+    if a.model and any(c.isspace() for c in a.model):
+        p.error('model must be one ID; pass effort separately')
+    if a.effort and a.agent != 'codex':
+        p.error('--effort is supported for Codex only')
+    argv = shlex.split(os.environ.get('HC_' + a.agent.upper() + '_CMD', a.agent))
+    if not argv:
+        p.error('launcher command is empty')
+    if not a.host:
+        resolved = shutil.which(argv[0])
+        if not resolved:
+            p.error('launcher executable is not on PATH: ' + argv[0])
+        argv[0] = resolved
+    if a.agent == 'codex':
+        if any(x == '--remote' or x.startswith('--remote=') for x in argv):
+            p.error('Core Codex requires --no-daemon; --remote is incompatible')
+        if '--no-daemon' not in argv:
+            argv.append('--no-daemon')
+        if '--no-alt-screen' not in argv:
+            argv.append('--no-alt-screen')
+    if a.model:
+        argv += ['--model', a.model]
+    if a.effort:
+        argv += ['-c', 'model_reasoning_effort=' + json.dumps(a.effort)]
+    if a.resume:
+        argv += (['resume', a.resume] if a.agent == 'codex' else ['--resume', a.resume])
+    if a.prompt is not None:
+        argv += ['--', a.prompt]
+    if not a.host:
+        # The running core may predate PATH changes. Only this new program gets
+        # the caller's PATH; the core and existing terminals keep their environment.
+        argv = ['/usr/bin/env', 'PATH=' + os.environ.get('PATH', '')] + argv
+    cmd = [os.environ.get('HC_BIN', 'hc'), 'run', '--bg', '--json', '--cwd', a.folder]
+    if a.host:
+        cmd += ['--on', a.host]
+    if a.label:
+        cmd += ['--name', a.label]
+    cmd += ['--'] + argv
+    # Capture only hc's launch result, never the agent's terminal output.
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        sys.stdout.write(result.stdout)
+        return result.returncode
+    sys.stdout.write(result.stdout)
+    value = json.loads(result.stdout)
+    if value.get('error'):
+        print('hc-spawn: hc returned a launch error; inspect hc ls before retrying', file=sys.stderr)
+        return 5
+    terminal = value.get('terminal')
+    address = terminal.get('address') if isinstance(terminal, dict) else terminal
+    address = address or value.get('address')
+    if not address:
+        print('hc-spawn: no terminal address; inspect hc ls before retrying', file=sys.stderr)
+        return 5
+    if a.await_result:
+        return subprocess.call([str(Path(__file__).with_name('hc-await')), address,
+                                '--timeout', str(a.await_timeout)])
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as e:
+        print('hc-spawn: ' + str(e), file=sys.stderr)
+        sys.exit(5)

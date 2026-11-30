@@ -14,6 +14,7 @@ build:
 
 test:
 	$(GO) test ./...
+	python3 -m unittest discover -s scripts -p test_hc_launchers.py
 
 vet:
 	$(GO) vet ./...

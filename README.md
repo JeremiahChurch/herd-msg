@@ -419,3 +419,59 @@ This release targets low message volume for one operator. Mailbox sweeps inspect
 retained metadata on the slow cleanup cadence and delete in bounded batches.
 Installation preserves explicit Codex, Claude and XDG home settings in the service,
 and includes the resolved herdr and Claude tool directories in its PATH.
+
+### Herdr desktop / herdr-core trial
+
+The trial build also supports herdr-core 0.1.22. It selects Core mode when
+`HC_TERMINAL_ID` or `HC_SOCKET` is set, including inside a legacy herdr lane
+that inherits either variable. `HERD_MSG_BACKEND=core` selects it from a normal
+shell; `HERD_MSG_BACKEND=tui` explicitly selects the original durable mailbox.
+With neither Core variable set, the original behavior is unchanged.
+
+Core mode uses native terminal addresses and hc JSON results:
+
+```sh
+HERD_MSG_BACKEND=core herd-msg-hc peers --json
+herd-msg-hc send review -- 'Inspect the result file and report back.'
+herd-msg-hc status review --json
+herd-msg-hc wait review --timeout 60 --json
+herd-msg-hc read review --lines 40
+herd-msg-hc machines --json
+herd-msg-hc watch --terminal review --json
+```
+
+Run `herd-msg-hc help` in Core mode for the complete command surface. `read`
+reads terminal output. `doctor` checks hc's version and running server;
+`setup` prints instructions and changes nothing. Core has no equivalent to
+herdr's notification API, so mailbox notifications are not redirected to agent
+input. Durable commands such as `inbox`, `reply`, `release`, `broker`, `link`
+and `notify` fail explicitly in Core mode. Core mode does not use the existing
+mailbox database, broker service, Claude receiver plugin or Codex daemon.
+
+Native hc sends paste and submit to an interactive program. They are subject to
+readiness, drafts and blocked status. They have no durable message ID, inbox,
+deduplication, operator release queue or proof in the recipient's transcript.
+Inspect an uncertain send before deciding whether to retry. Trust is the local
+account plus SSH access, with no per-link auto-run gate. A received message
+cannot grant user approval. Do not use `hc send --force` to bypass a decision.
+
+The new `scripts/hc-spawn` and `scripts/hc-await` leave the existing launchers
+alone. They require Python 3 and hc on PATH. For example:
+
+```sh
+scripts/hc-spawn -a codex -l review /path/to/repo 'Review only. No subagents.'
+scripts/hc-await review --timeout 60
+```
+
+Codex is always started with `--no-daemon --no-alt-screen`; Claude and Codex
+retain their normal permission settings. Launcher overrides use
+`HC_CLAUDE_CMD` / `HC_CODEX_CMD` as separate argv, never shell evaluation.
+Local launches pin the executable and pass the caller's PATH to that new
+program, so a long-running Core can keep its existing environment. `HC_BIN`
+selects an explicit hc executable for the adapter and both launchers.
+`-H MACHINE` chooses a saved hc machine, and folders are literal paths on that
+machine. `--await` passes the returned address to hc-await. Long waits are one
+native event-driven wait. Its exit code 0 means stopped, not task success;
+`-r /local/unique-report` additionally requires a report starting with `ok`.
+Missing reports fail rather than claiming completion. For remote work, inspect
+or fetch the result with hc before judging success.

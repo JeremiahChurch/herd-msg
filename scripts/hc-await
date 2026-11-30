@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Wait on an hc terminal and distinguish status from task success.
+
+Usage: hc-await TERMINAL [-t SECONDS] [--json] [-r REPORT]
+Exit: 0 stopped cleanly, 1 error/failed report, 2 blocked, 3 not started,
+4 timeout, 5 usage/transport/unknown result, 6 message interrupted the wait.
+Without a report, idle/done means only that the program stopped working.
+-r accepts an explicit local result file beginning with ok, fail or error.
+Use a new report path for each task; remote reports must be fetched separately.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def verdict(value):
+    reason = value.get('reason')
+    status = value.get('status')
+    if reason == 'timeout':
+        return 4
+    if reason == 'message':
+        return 6
+    if reason == 'not_started':
+        return 3
+    if status == 'blocked':
+        return 2
+    if status == 'error':
+        return 1
+    if reason == 'exit':
+        return 0 if value.get('exit_code') == 0 and value.get('signal') is None else 1
+    if reason == 'status' and value.get('ended') and status in ('idle', 'done'):
+        return 0
+    return 5
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('terminal')
+    p.add_argument('-t', '--timeout', type=int, default=3600)
+    p.add_argument('--json', action='store_true')
+    p.add_argument('-r', '--require-report', type=Path)
+    a = p.parse_args()
+    if a.timeout <= 0:
+        p.error('--timeout must be positive')
+    if a.terminal.startswith('-'):
+        p.error('invalid terminal address')
+    # hc waits on reported turns, including launch-task tracking; no idle polling.
+    result = subprocess.run([os.environ.get('HC_BIN', 'hc'), 'wait', '--json',
+                             '--timeout', str(a.timeout), '--', a.terminal],
+                            stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        sys.stdout.write(result.stdout)
+        return 5
+    value = json.loads(result.stdout)
+    code = verdict(value)
+    if code == 0 and a.require_report:
+        if not a.require_report.is_file():
+            print('hc-await: stopped, but the required report is missing', file=sys.stderr)
+            code = 5
+        else:
+            with a.require_report.open() as report:
+                first = report.readline(4096).strip().lower()
+            if first == 'ok' or first.startswith('ok:'):
+                code = 0
+            elif first.startswith(('fail', 'error')):
+                code = 1
+            else:
+                print('hc-await: report must start with ok, fail or error', file=sys.stderr)
+                code = 5
+    if a.json:
+        sys.stdout.write(result.stdout)
+    else:
+        print(f"{value.get('terminal')}: {value.get('reason')} {value.get('status') or ''}".rstrip())
+    if code == 0 and not a.require_report:
+        print('hc-await: program stopped; inspect its result to confirm task success', file=sys.stderr)
+    return code
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as e:
+        print('hc-await: ' + str(e), file=sys.stderr)
+        sys.exit(5)

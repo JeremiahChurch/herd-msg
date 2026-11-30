@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/JeremiahChurch/herd-msg/internal/backend"
 	"github.com/JeremiahChurch/herd-msg/internal/broker"
 	"github.com/JeremiahChurch/herd-msg/internal/drivers/claude"
 	"github.com/JeremiahChurch/herd-msg/internal/drivers/codex"
@@ -287,6 +288,15 @@ func (c *command) offlineConfig(r broker.Request) (any, error) {
 	return config, nil
 }
 func Run(ctx context.Context, args []string, out, errout io.Writer, version string) int {
+	b, e := backend.Select(backend.TUI(runTUI))
+	if e != nil {
+		fmt.Fprintln(errout, e)
+		return 1
+	}
+	return b.Run(ctx, args, out, errout, version)
+}
+
+func runTUI(ctx context.Context, args []string, out, errout io.Writer, version string) int {
 	rest, o, e := parse(args)
 	c := &command{ctx: ctx, out: out, err: errout, version: version, opts: o}
 	if e != nil {

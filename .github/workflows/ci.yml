@@ -21,6 +21,7 @@ jobs:
       - run: go vet ./...
       # Tests tagged live require an explicit opt-in and are excluded here.
       - run: go test ./...
+      - run: python3 -m unittest discover -s scripts -p test_hc_launchers.py
       - name: race tests
         env:
           CGO_ENABLED: '1'
