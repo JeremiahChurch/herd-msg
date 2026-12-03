@@ -8,11 +8,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/JeremiahChurch/herd-msg/internal/broker"
+	"github.com/JeremiahChurch/herd-msg/internal/identity"
 	"github.com/JeremiahChurch/herd-msg/internal/states"
 	"github.com/JeremiahChurch/herd-msg/internal/store"
 )
@@ -292,7 +294,7 @@ func TestResumeFencedConversationWhilePreviousProcessLives(t *testing.T) {
 	}
 	parent := filepath.Join(t.TempDir(), "new-parent.sock")
 	bindHistory(t, home, parent, "tok", "A")
-	c := &child{home: home, socket: parent, token: "tok", instance: "new-inst", endpoint: "/tmp/new", pane: "test-pane", active: map[string]bool{}}
+	c := &child{home: home, socket: parent, token: "tok", instance: "new-inst", endpoint: "/tmp/new", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "test-pane"}}, active: map[string]bool{}}
 	e = c.sync(ctx)
 	d, _ := b.Store.Read(ctx)
 	t.Logf("resume A sync err=%v; A.Generation=%q instance=%q child.status=%+v", e, d.Sessions["A"].Generation, d.Sessions["A"].Hints["instance"], c.state())
@@ -334,11 +336,110 @@ func TestRegistrationFailureDoesNotLongPollBeforeRetry(t *testing.T) {
 	socket := filepath.Join(home, "parent.sock")
 	bindHistory(t, home, socket, "token", "unregistered")
 	// A pane absent from the synthetic herdr snapshot cannot register yet.
-	c := &child{home: home, socket: socket, token: "token", pane: "absent", active: map[string]bool{}}
+	c := &child{home: home, socket: socket, token: "token", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "absent"}}, active: map[string]bool{}}
 	if e := c.sync(ctx); e == nil {
 		t.Fatal("missing pane registered")
 	}
 	if c.pollToken != "" {
 		t.Fatal("registration failure armed a long poll")
+	}
+}
+
+// fakeHC makes hc report one herdr-core Claude terminal, t7.
+func fakeHC(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	list := `{"hidden_finished":0,"machines":[],"terminals":[{"address":"t7","agent":"claude-code","cwd":"/home/u/proj","state":"live","status":"idle","where":"proj / 1"}]}`
+	script := "#!/bin/sh\ntest \"$HC_SOCKET\" = /run/test-core.sock || exit 4\nprintf '%s\\n' '" + list + "'\n"
+	if e := os.WriteFile(filepath.Join(dir, "hc"), []byte(script), 0700); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("HC_BIN", filepath.Join(dir, "hc"))
+}
+
+func TestCoreTerminalRegistersWithBackendHints(t *testing.T) {
+	fakeHerdr(t)
+	fakeHC(t)
+	home, b, ctx := receiverSetup(t)
+	socket := filepath.Join(home, "parent.sock")
+	bindHistory(t, home, socket, "token", "core-conversation")
+	// A stale herdr pane variable must not win over the backend that sees Claude.
+	locations := []identity.Location{{Backend: identity.BackendHerdr, Pane: "w9:p9"}, {Backend: identity.BackendCore, Pane: "t7", Session: "/run/test-core.sock"}}
+	c := &child{home: home, socket: socket, token: "token", instance: "core-inst", endpoint: "/tmp/core-endpoint", locations: locations, active: map[string]bool{}}
+	if e := c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	d, e := b.Store.Read(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := d.Sessions["core-conversation"]
+	if s.Pane != "t7" || s.Name != "proj" || s.Hints["backend"] != identity.BackendCore || s.Hints["hc_socket"] != "/run/test-core.sock" || s.Hints["herdr_session"] != "" {
+		t.Fatalf("core registration: %+v", s)
+	}
+	// The classic pane alone is still registered through herdr classic.
+	bindHistory(t, home, socket, "token", "classic-conversation")
+	c = &child{home: home, socket: socket, token: "token", instance: "classic-inst", endpoint: "/tmp/classic-endpoint", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "test-pane"}, {Backend: identity.BackendCore, Pane: "t7", Session: "/run/test-core.sock"}}, active: map[string]bool{}}
+	if e = c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	d, _ = b.Store.Read(ctx)
+	s = d.Sessions["classic-conversation"]
+	if s.Pane != "test-pane" || s.Hints["backend"] != identity.BackendHerdr {
+		t.Fatalf("classic registration: %+v", s)
+	}
+}
+
+// fakeBoth makes herdr classic and herdr-core each report a Claude in the
+// receiver's candidate panes. herdrBody runs for herdr pane process-info.
+func fakeBoth(t *testing.T, herdrAgents, herdrProcess, hcGetPID string) {
+	t.Helper()
+	dir := t.TempDir()
+	herdr := "#!/bin/sh\ncase \"$*\" in\n *process-info*) " + herdrProcess + ";;\n *) " + herdrAgents + ";;\nesac\n"
+	list := `{"machines":[],"terminals":[{"address":"t7","agent":"claude-code","cwd":"/home/u/proj","state":"live","status":"idle","where":"proj / 1"}]}`
+	hc := "#!/bin/sh\ncase \"$1\" in\n get) printf '{\"pid\":" + hcGetPID + "}\\n';;\n *) printf '%s\\n' '" + list + "';;\nesac\n"
+	for name, body := range map[string]string{"herdr": herdr, "hc": hc} {
+		if e := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("HC_BIN", filepath.Join(dir, "hc"))
+}
+
+func TestBothBackendsObservingClaudePreferTheReceiversAncestor(t *testing.T) {
+	agents := `printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","agent":"claude","agent_status":"working"}]}}'`
+	unrelated := `printf '%s\n' '{"result":{"process_info":{"pane_id":"w1:p1","foreground_process_group_id":999999,"foreground_processes":[{"pid":999998}]}}}'`
+	// The test process stands in for Claude, the receiver's parent.
+	fakeBoth(t, agents, unrelated, strconv.Itoa(os.Getpid()))
+	home, b, ctx := receiverSetup(t)
+	socket := filepath.Join(home, "parent.sock")
+	bindHistory(t, home, socket, "token", "conversation")
+	c := &child{home: home, socket: socket, token: "token", instance: "i", endpoint: "/tmp/e", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "w1:p1"}, {Backend: identity.BackendCore, Pane: "t7"}}, active: map[string]bool{}}
+	if e := c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	d, _ := b.Store.Read(ctx)
+	if s := d.Sessions["conversation"]; s.Pane != "t7" || s.Hints["backend"] != identity.BackendCore {
+		t.Fatalf("unrelated herdr classic Claude won: %+v", s)
+	}
+}
+
+func TestSlowHerdrClassicDoesNotStarveCoreRegistration(t *testing.T) {
+	fakeBoth(t, "exec sleep 5", "exec sleep 5", "1")
+	home, b, ctx := receiverSetup(t)
+	socket := filepath.Join(home, "parent.sock")
+	bindHistory(t, home, socket, "token", "conversation")
+	c := &child{home: home, socket: socket, token: "token", instance: "i", endpoint: "/tmp/e", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "w1:p1"}, {Backend: identity.BackendCore, Pane: "t7"}}, active: map[string]bool{}}
+	start := time.Now()
+	if e := c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("registration waited for the slow backend", time.Since(start))
+	}
+	d, _ := b.Store.Read(ctx)
+	if s := d.Sessions["conversation"]; s.Pane != "t7" {
+		t.Fatalf("core terminal did not register: %+v", s)
 	}
 }

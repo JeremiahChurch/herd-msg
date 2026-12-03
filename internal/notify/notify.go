@@ -1,16 +1,22 @@
-// Package notify sends durable, deduplicated operator alerts through herdr.
+// Package notify sends durable, deduplicated operator alerts through herdr
+// classic. herdr-core has no notification command, so a machine without a
+// running herdr classic server keeps its alerts in doctor and status.
 package notify
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/JeremiahChurch/herd-msg/internal/identity"
 	"github.com/JeremiahChurch/herd-msg/internal/policy"
 	"github.com/JeremiahChurch/herd-msg/internal/setup"
 	"github.com/JeremiahChurch/herd-msg/internal/states"
@@ -23,6 +29,25 @@ type State struct {
 }
 
 const ConfirmationNoticeDelay = 15 * time.Minute
+
+// ErrUnavailable means no herdr classic server can show a notification. Unsent
+// alerts stay pending and go out once a server is reachable.
+var ErrUnavailable = errors.New("herdr notifications unavailable: no herdr classic server is running; alerts remain in herd-msg doctor and status")
+
+// herdrSend checks for a reachable herdr classic server before running the
+// notification command, so an absent server is one quiet, known condition.
+func herdrSend(ctx context.Context, title, body string) error {
+	if _, e := exec.LookPath("herdr"); e != nil {
+		return ErrUnavailable
+	}
+	conn, e := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", identity.SocketPath(""))
+	if e != nil {
+		return ErrUnavailable
+	}
+	conn.Close()
+	_, e = setup.Run(ctx, "herdr", "notification", "show", title, "--body", body, "--sound", "none")
+	return e
+}
 
 type Notifier struct {
 	ActiveLinks map[string]bool
@@ -140,10 +165,7 @@ func (n Notifier) sweep(ctx context.Context, d *store.Data, now time.Time) error
 	sort.Strings(keys)
 	send := n.Send
 	if send == nil {
-		send = func(ctx context.Context, title, body string) error {
-			_, e := setup.Run(ctx, "herdr", "notification", "show", title, "--body", body, "--sound", "none")
-			return e
-		}
+		send = herdrSend
 	}
 	var sendErr error
 	for _, key := range keys {
@@ -153,6 +175,9 @@ func (n Notifier) sweep(ctx context.Context, d *store.Data, now time.Time) error
 		}
 		if e = send(ctx, "herd-msg needs attention", detail); e != nil {
 			sendErr = e
+			if errors.Is(e, ErrUnavailable) {
+				break
+			}
 			continue
 		}
 		state.Sent[key] = detail
@@ -198,10 +223,7 @@ func (n Notifier) Failure(ctx context.Context, key, detail, fix string) error {
 	}
 	send := n.Send
 	if send == nil {
-		send = func(ctx context.Context, title, body string) error {
-			_, e := setup.Run(ctx, "herdr", "notification", "show", title, "--body", body, "--sound", "none")
-			return e
-		}
+		send = herdrSend
 	}
 	if e = send(ctx, "herd-msg needs attention", body); e != nil {
 		return e

@@ -658,6 +658,7 @@ func (c *command) runBroker() error {
 		broker.WatchWrites(ctx, broker.WriteProbeInterval, broker.WriteStallLimit, b.WriteProbe, func(since time.Time, cause error) { c.writesStalled(since, cause) })
 	})
 	startMaintenance(func() { harnessidentity.WatchAgents(ctx, os.Getenv("HERDR_SESSION"), b.WakeDiscovery) })
+	startMaintenance(func() { harnessidentity.WatchCore(ctx, b.WakeDiscovery) })
 	startMaintenance(func() {
 		b.RunDiscovery(ctx, func(ctx context.Context) {
 			pass := harnessidentity.CachedAgents(ctx)
@@ -707,6 +708,7 @@ func (c *command) monitorInterval(ctx context.Context, b *broker.Broker, interva
 	next := time.Time{}
 	notifier := notify.Notifier{Path: filepath.Join(c.home, "notifications.json")}
 	isolated := os.Getenv("HERD_MSG_HOME") != ""
+	lastNotice := ""
 	for {
 		if !time.Now().Before(next) {
 			d, config, e := b.Snapshot(ctx)
@@ -746,8 +748,15 @@ func (c *command) monitorInterval(ctx context.Context, b *broker.Broker, interva
 			for name := range config.Links {
 				notifier.ActiveLinks[name] = true
 			}
+			// Log a notification failure once until it changes, so a machine
+			// without a herdr classic server does not fill the journal.
 			if e = notifier.Sweep(ctx, d, time.Now()); e != nil && ctx.Err() == nil {
-				fmt.Fprintln(c.err, "notification:", e)
+				if e.Error() != lastNotice {
+					fmt.Fprintln(c.err, "notification:", e)
+				}
+				lastNotice = e.Error()
+			} else if e == nil {
+				lastNotice = ""
 			}
 		}
 		select {

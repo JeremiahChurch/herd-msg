@@ -72,14 +72,16 @@ func Call(ctx context.Context, path string, q Control) (Reply, error) {
 }
 
 type child struct {
-	home, socket, token, endpoint, instance, pane, herdr string
-	op                                                   sync.Mutex
-	mu                                                   sync.Mutex
-	status                                               Status
-	session                                              store.Session
-	bindingKey                                           string
-	active                                               map[string]bool
-	pollToken, pollBinding                               string
+	home, socket, token, endpoint, instance string
+	// locations are the candidate panes from the environment, herdr classic first.
+	locations              []identity.Location
+	op                     sync.Mutex
+	mu                     sync.Mutex
+	status                 Status
+	session                store.Session
+	bindingKey             string
+	active                 map[string]bool
+	pollToken, pollBinding string
 }
 
 func (c *child) state() Status {
@@ -153,13 +155,17 @@ func (c *child) sync(ctx context.Context) error {
 	if fingerprint(string(encoded)) != key {
 		return nil
 	}
-	a, e := identity.Pane(ctx, store.Session{Pane: c.pane, Hints: map[string]string{"herdr_session": c.herdr}})
+	a, loc, e := c.locate(ctx)
 	if e != nil {
 		return e
 	}
-	name := identity.Name(ctx, a, c.herdr)
+	name := identity.Name(ctx, a, loc.Session)
 	makeSession := func(b Binding) store.Session {
-		return store.Session{ID: b.ID, Name: name, Harness: "claude", State: "live", Pane: c.pane, Outstanding: []string{}, Hints: map[string]string{"endpoint": c.endpoint, "instance": c.instance, "transcript": b.Transcript, "cwd": b.Cwd, "herdr_session": c.herdr}}
+		hints := loc.Hints()
+		for k, v := range map[string]string{"endpoint": c.endpoint, "instance": c.instance, "transcript": b.Transcript, "cwd": b.Cwd} {
+			hints[k] = v
+		}
+		return store.Session{ID: b.ID, Name: name, Harness: "claude", State: "live", Pane: loc.Pane, Outstanding: []string{}, Hints: hints}
 	}
 	alive := func(s store.Session) bool {
 		path := s.Hints["endpoint"]
@@ -255,6 +261,68 @@ func (c *child) sync(ctx context.Context) error {
 	c.mu.Unlock()
 	return nil
 }
+
+// locate picks the environment location whose backend observes this Claude
+// session. A herdr-core server started inside a herdr pane (or the reverse) can
+// leave both variables set, and both panes may run some Claude. With more than
+// one observed candidate, the one whose pane processes are the nearest
+// ancestors of this receiver wins; without process evidence, herdr classic
+// stays first. Each candidate gets its own share of the time budget, so a slow
+// backend cannot starve the other.
+func (c *child) locate(ctx context.Context) (identity.Agent, identity.Location, error) {
+	locations := c.locations
+	if len(locations) == 0 {
+		locations = []identity.Location{{Backend: identity.BackendHerdr}}
+	}
+	type found struct {
+		agent identity.Agent
+		loc   identity.Location
+	}
+	observed := []found{}
+	var first error
+	for i, loc := range locations {
+		call, cancel := context.WithTimeout(ctx, share(ctx, len(locations)-i+1))
+		a, e := identity.Pane(call, store.Session{Pane: loc.Pane, Hints: loc.Hints()})
+		cancel()
+		if e == nil {
+			observed = append(observed, found{a, loc})
+		} else if first == nil {
+			first = e
+		}
+	}
+	if len(observed) == 0 {
+		return identity.Agent{}, identity.Location{}, first
+	}
+	if len(observed) == 1 {
+		return observed[0].agent, observed[0].loc, nil
+	}
+	ancestors := identity.Ancestors(os.Getpid())
+	best, bestDepth := 0, -1
+	for i, f := range observed {
+		call, cancel := context.WithTimeout(ctx, share(ctx, len(observed)-i+1))
+		pids, e := f.loc.PIDs(call)
+		cancel()
+		if e != nil {
+			continue
+		}
+		for _, pid := range pids {
+			if depth, ok := ancestors[pid]; ok && (bestDepth < 0 || depth < bestDepth) {
+				best, bestDepth = i, depth
+			}
+		}
+	}
+	return observed[best].agent, observed[best].loc, nil
+}
+
+// share divides the time left on ctx between the remaining calls. Callers
+// count one extra share for the registration that follows.
+func share(ctx context.Context, remaining int) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok || remaining < 1 {
+		return time.Second
+	}
+	return time.Until(deadline) / time.Duration(remaining)
+}
 func notSent(reason string) broker.Result {
 	return broker.Result{Outcome: broker.NotSent, Class: "precondition_race", Proof: "no parent user bytes written: " + reason}
 }
@@ -334,7 +402,7 @@ func Run(ctx context.Context, home string, in io.Reader, out, errOut io.Writer) 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &child{home: home, socket: socket, token: token, instance: store.Random(), pane: os.Getenv("HERDR_PANE_ID"), herdr: os.Getenv("HERDR_SESSION"), active: map[string]bool{}}
+	c := &child{home: home, socket: socket, token: token, instance: store.Random(), locations: identity.Locations(), active: map[string]bool{}}
 	stdio := make(chan error, 1)
 	go func() { stdio <- mcp(in, out); cancel() }()
 	var owner *os.File

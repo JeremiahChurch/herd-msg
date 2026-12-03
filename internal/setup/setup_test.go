@@ -18,7 +18,7 @@ func fixture(t *testing.T) (Paths, string) {
 	if e := os.MkdirAll(bin, 0700); e != nil {
 		t.Fatal(e)
 	}
-	for _, key := range []string{"HERD_MSG_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FAIL_AT"} {
+	for _, key := range []string{"HERD_MSG_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FAIL_AT", "HC_BIN"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("HOME", home)
@@ -272,5 +272,50 @@ func TestServicePreservesInstalledHomesAndResolvedToolPaths(t *testing.T) {
 		if !strings.Contains(string(unit), want) {
 			t.Fatal("service lost installation setting", want, string(unit))
 		}
+	}
+}
+
+// A herdr-core-only machine installs without the herdr classic viewer, and
+// uninstall does not need herdr either.
+func TestCoreOnlyInstallSkipsHerdrViewer(t *testing.T) {
+	p, source := fixture(t)
+	bin := filepath.Join(p.Home, "fake-bin")
+	if e := os.Remove(filepath.Join(bin, "herdr")); e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	if _, e := installFixture(ctx, source); e == nil || !strings.Contains(e.Error(), "herdr-core") {
+		t.Fatal("install without any terminal backend", e)
+	}
+	// HC_BIN selects an hc outside the searched directories; an old one is refused.
+	other := filepath.Join(p.Home, "elsewhere")
+	if e := os.Mkdir(other, 0700); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("HC_BIN", filepath.Join(other, "hc"))
+	if e := os.WriteFile(filepath.Join(other, "hc"), []byte("#!/bin/sh\necho 'hc 0.1.21'\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := installFixture(ctx, source); e == nil || !strings.Contains(e.Error(), "0.1.22") {
+		t.Fatal("old hc accepted", e)
+	}
+	if e := os.WriteFile(filepath.Join(other, "hc"), []byte("#!/bin/sh\necho 'hc 0.1.22'\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	r, e := installFixture(ctx, source)
+	if e != nil || !r.Installed {
+		t.Fatal(r, e)
+	}
+	if unit, _ := os.ReadFile(p.Unit); !strings.Contains(string(unit), "HC_BIN="+filepath.Join(other, "hc")) {
+		t.Fatal("service lost HC_BIN", string(unit))
+	}
+	if _, e = os.Stat(filepath.Join(p.Home, "herdr")); !os.IsNotExist(e) {
+		t.Fatal("herdr viewer linked without herdr")
+	}
+	if !strings.Contains(strings.Join(r.Notes, " "), "herd-msg watch") {
+		t.Fatal("missing viewer note", r.Notes)
+	}
+	if _, e = Remove(ctx, false); e != nil {
+		t.Fatal(e)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -358,6 +359,7 @@ func TestIsolatedBrokerSkipsAccountChecksAndNotifications(t *testing.T) {
 }
 
 func TestInvalidConfigStillReachesNotificationMonitor(t *testing.T) {
+	fakeHerdrServer(t)
 	home := t.TempDir()
 	mailbox := filepath.Join(home, "mailbox")
 	t.Setenv("HERD_MSG_HOME", "")
@@ -442,6 +444,7 @@ func TestBadConfigurationAtBrokerStartupNotifiesOnce(t *testing.T) {
 			if e := os.Mkdir(bin, 0700); e != nil {
 				t.Fatal(e)
 			}
+			fakeHerdrServer(t)
 			script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/alerts\"\n"
 			if e := os.WriteFile(filepath.Join(bin, "herdr"), []byte(script), 0700); e != nil {
 				t.Fatal(e)
@@ -496,4 +499,21 @@ func TestPeersRejectsUnknownArgumentsAndShowsEveryoneWithoutBroker(t *testing.T)
 			t.Fatal(args, code, text)
 		}
 	}
+}
+
+// fakeHerdrServer stands in for a running herdr classic server, which the
+// notifier requires before it runs the fake herdr command.
+func fakeHerdrServer(t *testing.T) {
+	t.Helper()
+	dir, e := os.MkdirTemp("", "hs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	l, e := net.Listen("unix", filepath.Join(dir, "herdr.sock"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { l.Close() })
+	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(dir, "herdr.sock"))
 }

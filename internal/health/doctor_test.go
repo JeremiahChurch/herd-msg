@@ -265,3 +265,59 @@ func TestBackgroundHealthNeverOpensShellEvenWhenClaudeIsMissing(t *testing.T) {
 		t.Fatal("background started bash", err)
 	}
 }
+
+// Doctor checks each installed terminal backend and needs only one of them.
+func TestDoctorChecksEachTerminalBackendPresent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("HC_BIN", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "claude"))
+	bin := filepath.Join(home, "bin")
+	if e := os.Mkdir(bin, 0700); e != nil {
+		t.Fatal(e)
+	}
+	for _, name := range []string{"systemctl", "loginctl", "claude"} {
+		if e := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 1\n"), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	t.Setenv("PATH", bin)
+	checks := func() map[string]Check {
+		d := store.Empty()
+		d.Sessions["c"] = store.Session{ID: "c", Harness: "claude", Generation: "g", Pane: "t7", Hints: map[string]string{"backend": "herdr-core"}}
+		r := Doctor(context.Background(), Options{Background: true, Data: d, SocketProbe: func(context.Context) error { return nil }})
+		out := map[string]Check{}
+		for _, c := range r.Checks {
+			out[c.Check] = c
+		}
+		return out
+	}
+	c := checks()
+	if c["terminal-backend"].OK || c["terminal-backend"].Check == "" {
+		t.Fatal("no backend passed", c)
+	}
+	hc := "#!/bin/sh\ncase \"$*\" in\n --version) echo 'hc 0.1.22';;\n 'server status --json') echo '{}';;\n 'ls --json') echo '{\"machines\":[],\"terminals\":[{\"address\":\"t7\",\"agent\":\"claude-code\",\"state\":\"live\"},{\"address\":\"t8\",\"agent\":\"claude-code\",\"state\":\"live\"}]}';;\n esac\n"
+	if e := os.WriteFile(filepath.Join(bin, "hc"), []byte(hc), 0700); e != nil {
+		t.Fatal(e)
+	}
+	c = checks()
+	if _, ok := c["terminal-backend"]; ok {
+		t.Fatal("core-only machine reported missing backend")
+	}
+	if _, ok := c["herdr-version"]; ok {
+		t.Fatal("absent herdr was checked")
+	}
+	if !c["herdr-core-version"].OK || !strings.Contains(c["herdr-core-version"].Detail, "0.1.22") {
+		t.Fatal(c["herdr-core-version"])
+	}
+	if r := c["herdr-core-receivers"]; !r.OK || !strings.Contains(r.Detail, "t8") || strings.Contains(r.Detail, "t7") {
+		t.Fatal("unregistered core Claude terminals", r)
+	}
+	if e := os.WriteFile(filepath.Join(bin, "herdr"), []byte("#!/bin/sh\necho 'herdr 0.9.5'\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	c = checks()
+	if !c["herdr-version"].OK || !c["herdr-core-version"].OK {
+		t.Fatal("both backends", c)
+	}
+}

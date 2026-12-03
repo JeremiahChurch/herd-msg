@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/JeremiahChurch/herd-msg/internal/broker"
+	"github.com/JeremiahChurch/herd-msg/internal/identity"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -162,17 +163,35 @@ func install(ctx context.Context, source string, ready func(context.Context, str
 	if err != nil {
 		return res, err
 	}
+	// Either terminal backend is enough: herdr classic, herdr-core (hc), or both.
 	herdr, findErr := Find(ctx, "herdr")
+	hc, hcErr := identity.HC()
+	if findErr != nil && hcErr != nil {
+		return res, errors.New("herdr 0.9.3 or newer, or herdr-core (hc) 0.1.22 or newer, is required")
+	}
+	if hcErr != nil {
+		hc = ""
+	} else {
+		hv, versionErr := Run(ctx, hc, "--version")
+		if versionErr != nil {
+			return res, versionErr
+		}
+		var major, minor, patch int
+		if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(hv)), "hc %d.%d.%d", &major, &minor, &patch); scanErr != nil || major == 0 && (minor < 1 || minor == 1 && patch < 22) {
+			return res, errors.New("herdr-core (hc) 0.1.22 or newer is required; run hc update")
+		}
+	}
 	if findErr != nil {
-		return res, findErr
-	}
-	hv, versionErr := Run(ctx, herdr, "--version")
-	if versionErr != nil {
-		return res, versionErr
-	}
-	var major, minor, patch int
-	if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(hv)), "herdr %d.%d.%d", &major, &minor, &patch); scanErr != nil || major == 0 && (minor < 9 || minor == 9 && patch < 3) {
-		return res, errors.New("herdr 0.9.3 or newer is required; run herdr update")
+		herdr = ""
+	} else {
+		hv, versionErr := Run(ctx, herdr, "--version")
+		if versionErr != nil {
+			return res, versionErr
+		}
+		var major, minor, patch int
+		if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(hv)), "herdr %d.%d.%d", &major, &minor, &patch); scanErr != nil || major == 0 && (minor < 9 || minor == 9 && patch < 3) {
+			return res, errors.New("herdr 0.9.3 or newer is required; run herdr update")
+		}
 	}
 	plugins, err := Run(ctx, claude, "plugin", "list", "--json")
 	if err != nil {
@@ -186,13 +205,16 @@ func install(ctx context.Context, source string, ready func(context.Context, str
 		return res, errors.New("invalid Claude plugin registry response")
 	}
 	hadPlugin, hadMarket := listed(plugins, Plugin), listed(markets, "herd-msg-local")
-	registry, registryErr := Run(ctx, herdr, "plugin", "list", "--json")
-	if registryErr != nil {
-		return res, registryErr
-	}
-	previousRoot, hadLink, registryErr := herdrLink(registry)
-	if registryErr != nil {
-		return res, registryErr
+	previousRoot, hadLink := "", false
+	if herdr != "" {
+		registry, registryErr := Run(ctx, herdr, "plugin", "list", "--json")
+		if registryErr != nil {
+			return res, registryErr
+		}
+		previousRoot, hadLink, registryErr = herdrLink(registry)
+		if registryErr != nil {
+			return res, registryErr
+		}
 	}
 	_, activeErr := Run(ctx, "systemctl", "--user", "is-active", "--quiet", Unit)
 	_, enabledErr := Run(ctx, "systemctl", "--user", "is-enabled", "--quiet", Unit)
@@ -294,8 +316,8 @@ func install(ctx context.Context, source string, ready func(context.Context, str
 	if err = tx.write(p.Skill, skill, 0600); err != nil {
 		return res, err
 	}
-	unit := "[Unit]\nDescription=Durable agent mailbox\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=" + unitQuote(p.Binary) + " broker\nRestart=on-failure\nRestartSec=5\nUMask=0077\nEnvironment=" + unitQuote("PATH="+strings.Join([]string{filepath.Dir(p.Binary), filepath.Dir(herdr), filepath.Dir(claude), "/usr/local/bin", "/usr/bin", "/bin"}, ":")) + "\nUnsetEnvironment=CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID\n\n[Install]\nWantedBy=default.target\n"
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"} {
+	unit := "[Unit]\nDescription=Durable agent mailbox\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=" + unitQuote(p.Binary) + " broker\nRestart=on-failure\nRestartSec=5\nUMask=0077\nEnvironment=" + unitQuote("PATH="+strings.Join(servicePath(p.Binary, herdr, hc, claude), ":")) + "\nUnsetEnvironment=CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID\n\n[Install]\nWantedBy=default.target\n"
+	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HC_BIN"} {
 		if value := os.Getenv(key); value != "" {
 			if !filepath.IsAbs(value) {
 				return res, fmt.Errorf("%s must be an absolute path", key)
@@ -314,9 +336,13 @@ func install(ctx context.Context, source string, ready func(context.Context, str
 	} else if e != nil {
 		return res, e
 	}
-	linked = !hadLink
-	if _, err = Run(ctx, herdr, "plugin", "link", p.Root); err != nil {
-		return res, err
+	if herdr != "" {
+		linked = !hadLink
+		if _, err = Run(ctx, herdr, "plugin", "link", p.Root); err != nil {
+			return res, err
+		}
+	} else {
+		res.Notes = append(res.Notes, "herdr classic is not installed, so the Messages overlay was not linked; run herd-msg watch in a herdr-core terminal instead.")
 	}
 	if !hadMarket {
 		touchedMarket = true
@@ -395,13 +421,16 @@ func Remove(ctx context.Context, purge bool) (Result, error) {
 	if !validRegistry(markets) {
 		return res, errors.New("invalid Claude marketplace registry response; repair claude plugin marketplace list --json before uninstall")
 	}
-	registry, e := Run(ctx, "herdr", "plugin", "list", "--json")
-	if e != nil {
-		return res, e
-	}
-	_, exists, e := herdrLink(registry)
-	if e != nil {
-		return res, e
+	// A machine with only herdr-core never linked the herdr classic viewer.
+	exists := false
+	if _, findErr := Find(ctx, "herdr"); findErr == nil {
+		registry, e := Run(ctx, "herdr", "plugin", "list", "--json")
+		if e != nil {
+			return res, e
+		}
+		if _, exists, e = herdrLink(registry); e != nil {
+			return res, e
+		}
 	}
 	if _, e = os.Stat(p.Unit); e == nil {
 		run("systemctl", "--user", "stop", Unit)
@@ -468,6 +497,28 @@ func pruneEmpty(root string) {
 	}
 }
 
+// servicePath gives the broker the directories of the tools it runs, without
+// duplicates. Missing backends contribute nothing.
+func servicePath(binary string, tools ...string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, dir := range append([]string{filepath.Dir(binary)}, append(dirs(tools), "/usr/local/bin", "/usr/bin", "/bin")...) {
+		if !seen[dir] {
+			seen[dir] = true
+			out = append(out, dir)
+		}
+	}
+	return out
+}
+func dirs(paths []string) []string {
+	out := []string{}
+	for _, p := range paths {
+		if p != "" {
+			out = append(out, filepath.Dir(p))
+		}
+	}
+	return out
+}
 func herdrLink(data []byte) (string, bool, error) {
 	var envelope struct {
 		Result struct {

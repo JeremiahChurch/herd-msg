@@ -127,3 +127,43 @@ func TestStalledAndMalformedReceiverStayUnavailable(t *testing.T) {
 		}
 	}
 }
+
+// A herdr-core recipient's availability comes from hc, with working and
+// unreported terminals holding mail exactly like herdr classic panes.
+func TestCoreRecipientAvailabilityFollowsTerminalStatus(t *testing.T) {
+	dir := t.TempDir()
+	status := filepath.Join(dir, "status")
+	script := "#!/bin/sh\nprintf '{\"hidden_finished\":0,\"machines\":[],\"terminals\":[{\"address\":\"t7\",\"agent\":\"claude-code\",\"state\":\"live\",\"status\":\"%s\"}]}\\n' \"$(cat '" + status + "')\"\n"
+	if e := os.WriteFile(filepath.Join(dir, "hc"), []byte(script), 0700); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("HC_BIN", filepath.Join(dir, "hc"))
+	path := filepath.Join(t.TempDir(), "child.sock")
+	l, e := net.Listen("unix", path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, e := l.Accept()
+			if e != nil {
+				return
+			}
+			var q receiver.Control
+			json.NewDecoder(c).Decode(&q)
+			json.NewEncoder(c).Encode(receiver.Reply{Status: receiver.Status{Session: "s", Generation: "g", Instance: "i"}})
+			c.Close()
+		}
+	}()
+	s := store.Session{ID: "s", Generation: "g", Pane: "t7", Hints: map[string]string{"endpoint": path, "instance": "i", "backend": "herdr-core"}}
+	for word, blocked := range map[string]bool{"idle": false, "done": false, "error": false, "working": true, "blocked": true, "": true} {
+		if e = os.WriteFile(status, []byte(word), 0600); e != nil {
+			t.Fatal(e)
+		}
+		a, e := (&Driver{}).SessionState(context.Background(), s)
+		if e != nil || a.State != "live" || a.Blocked != blocked {
+			t.Fatal(word, a, e)
+		}
+	}
+}
