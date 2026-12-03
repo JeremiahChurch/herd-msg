@@ -165,7 +165,7 @@ name, then its `herd-msg.name` or `name` label, then its desktop space (the part
 terminals hold mail, as herdr classic panes do.
 
 The broker follows `hc events` for prompt delivery and still resyncs on its usual
-schedule. It finds `hc` on PATH, then in `~/.local/bin`; `HC_BIN` overrides it.
+schedule. It finds `hc` on PATH, then in `~/.local/bin`; `HC_BIN` overrides it, and setup keeps that override in the service. Setup requires hc 0.1.22 or newer when hc is installed.
 Saved machines come from `herdr machine list` and `hc machine ls`; entries with the
 same SSH target merge, so `link` accepts either backend's name.
 

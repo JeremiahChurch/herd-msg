@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/JeremiahChurch/herd-msg/internal/broker"
+	"github.com/JeremiahChurch/herd-msg/internal/identity"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -164,9 +165,21 @@ func install(ctx context.Context, source string, ready func(context.Context, str
 	}
 	// Either terminal backend is enough: herdr classic, herdr-core (hc), or both.
 	herdr, findErr := Find(ctx, "herdr")
-	hc, hcErr := Find(ctx, "hc")
+	hc, hcErr := identity.HC()
 	if findErr != nil && hcErr != nil {
 		return res, errors.New("herdr 0.9.3 or newer, or herdr-core (hc) 0.1.22 or newer, is required")
+	}
+	if hcErr != nil {
+		hc = ""
+	} else {
+		hv, versionErr := Run(ctx, hc, "--version")
+		if versionErr != nil {
+			return res, versionErr
+		}
+		var major, minor, patch int
+		if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(hv)), "hc %d.%d.%d", &major, &minor, &patch); scanErr != nil || major == 0 && (minor < 1 || minor == 1 && patch < 22) {
+			return res, errors.New("herdr-core (hc) 0.1.22 or newer is required; run hc update")
+		}
 	}
 	if findErr != nil {
 		herdr = ""
@@ -304,7 +317,7 @@ func install(ctx context.Context, source string, ready func(context.Context, str
 		return res, err
 	}
 	unit := "[Unit]\nDescription=Durable agent mailbox\nAfter=default.target\n\n[Service]\nType=simple\nExecStart=" + unitQuote(p.Binary) + " broker\nRestart=on-failure\nRestartSec=5\nUMask=0077\nEnvironment=" + unitQuote("PATH="+strings.Join(servicePath(p.Binary, herdr, hc, claude), ":")) + "\nUnsetEnvironment=CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID\n\n[Install]\nWantedBy=default.target\n"
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"} {
+	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HC_BIN"} {
 		if value := os.Getenv(key); value != "" {
 			if !filepath.IsAbs(value) {
 				return res, fmt.Errorf("%s must be an absolute path", key)
