@@ -35,8 +35,15 @@ func Address(address, local string) (name, machine string, err error) {
 const MinIDPrefix = 8
 
 func Visible(s store.Session) bool { return !s.Tombstone && !(s.Generation == "" && s.Successor != "") }
+
+// Public is the session shape shared with linked machines. Only the pane's
+// backend hint travels, so a peer can tell t7 from a herdr classic pane.
 func Public(s store.Session) store.Session {
-	return store.Session{ID: s.ID, Name: s.Name, Machine: s.Machine, Harness: s.Harness, State: s.State, Pane: s.Pane, LastSeen: s.LastSeen, Blocked: s.Blocked, Reason: s.Reason}
+	out := store.Session{ID: s.ID, Name: s.Name, Machine: s.Machine, Harness: s.Harness, State: s.State, Pane: s.Pane, LastSeen: s.LastSeen, Blocked: s.Blocked, Reason: s.Reason}
+	if s.Pane != "" && s.Hints["backend"] != "" {
+		out.Hints = map[string]string{"backend": Backend(s)}
+	}
+	return out
 }
 func Resolve(d *store.Data, address, local string) (store.Session, string, error) {
 	addr, machine, e := Address(address, local)
@@ -119,6 +126,7 @@ type Peer struct {
 	Harness   string    `json:"harness"`
 	State     string    `json:"state"`
 	Pane      string    `json:"pane"`
+	Backend   string    `json:"backend,omitempty"`
 	LastSeen  time.Time `json:"last_seen"`
 	CachedAge int64     `json:"cached_age_seconds"`
 }
@@ -133,7 +141,11 @@ func Peers(d *store.Data, c policy.Config, now time.Time, offline bool) []Peer {
 		if down {
 			state = "offline"
 		}
-		out = append(out, Peer{Blocked: s.Blocked && !down, Reason: s.Reason, ID: s.ID, Name: s.Name, Machine: s.Machine, Harness: s.Harness, State: state, Pane: s.Pane, LastSeen: s.LastSeen, CachedAge: age})
+		backend := ""
+		if s.Pane != "" {
+			backend = Backend(s)
+		}
+		out = append(out, Peer{Blocked: s.Blocked && !down, Reason: s.Reason, ID: s.ID, Name: s.Name, Machine: s.Machine, Harness: s.Harness, State: state, Pane: s.Pane, Backend: backend, LastSeen: s.LastSeen, CachedAge: age})
 	}
 	for _, s := range d.Sessions {
 		add(s, 0, offline)

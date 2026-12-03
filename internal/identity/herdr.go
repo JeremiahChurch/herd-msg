@@ -22,6 +22,9 @@ type Agent struct {
 	Session   struct {
 		Value string `json:"value"`
 	} `json:"agent_session"`
+	// Backend is empty for herdr classic agents.
+	Backend string `json:"-"`
+	core    Terminal
 }
 
 type cacheKey struct{}
@@ -32,6 +35,7 @@ type agentResult struct {
 type agentCache struct {
 	mu     sync.Mutex
 	values map[string]agentResult
+	core   map[string]coreResult
 }
 
 // CachedAgents shares one fresh herdr snapshot per named server within a refresh pass.
@@ -84,7 +88,12 @@ func readAgents(ctx context.Context, session string) ([]Agent, error) {
 	}
 	return r.Result.Agents, nil
 }
+
+// Pane observes a Claude session's pane through the backend recorded on it.
 func Pane(ctx context.Context, s store.Session) (Agent, error) {
+	if Backend(s) == BackendCore {
+		return corePane(ctx, s)
+	}
 	agents, e := Agents(ctx, s.Hints["herdr_session"])
 	if e != nil {
 		return Agent{}, e
@@ -96,7 +105,14 @@ func Pane(ctx context.Context, s store.Session) (Agent, error) {
 	}
 	return Agent{}, errors.New("recipient pane is not observed; waiting for herdr")
 }
+
+// Name picks a display name for an observed pane. herdr classic uses the pane
+// name, then its workspace label; herdr-core uses the terminal's name, labels,
+// space and folder.
 func Name(ctx context.Context, a Agent, session string) string {
+	if a.Backend == BackendCore {
+		return coreName(a.core)
+	}
 	if policy.Identity(a.Name) == nil {
 		return a.Name
 	}

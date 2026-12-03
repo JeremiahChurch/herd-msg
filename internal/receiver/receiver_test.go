@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/JeremiahChurch/herd-msg/internal/broker"
+	"github.com/JeremiahChurch/herd-msg/internal/identity"
 	"github.com/JeremiahChurch/herd-msg/internal/states"
 	"github.com/JeremiahChurch/herd-msg/internal/store"
 )
@@ -292,7 +293,7 @@ func TestResumeFencedConversationWhilePreviousProcessLives(t *testing.T) {
 	}
 	parent := filepath.Join(t.TempDir(), "new-parent.sock")
 	bindHistory(t, home, parent, "tok", "A")
-	c := &child{home: home, socket: parent, token: "tok", instance: "new-inst", endpoint: "/tmp/new", pane: "test-pane", active: map[string]bool{}}
+	c := &child{home: home, socket: parent, token: "tok", instance: "new-inst", endpoint: "/tmp/new", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "test-pane"}}, active: map[string]bool{}}
 	e = c.sync(ctx)
 	d, _ := b.Store.Read(ctx)
 	t.Logf("resume A sync err=%v; A.Generation=%q instance=%q child.status=%+v", e, d.Sessions["A"].Generation, d.Sessions["A"].Hints["instance"], c.state())
@@ -334,11 +335,56 @@ func TestRegistrationFailureDoesNotLongPollBeforeRetry(t *testing.T) {
 	socket := filepath.Join(home, "parent.sock")
 	bindHistory(t, home, socket, "token", "unregistered")
 	// A pane absent from the synthetic herdr snapshot cannot register yet.
-	c := &child{home: home, socket: socket, token: "token", pane: "absent", active: map[string]bool{}}
+	c := &child{home: home, socket: socket, token: "token", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "absent"}}, active: map[string]bool{}}
 	if e := c.sync(ctx); e == nil {
 		t.Fatal("missing pane registered")
 	}
 	if c.pollToken != "" {
 		t.Fatal("registration failure armed a long poll")
+	}
+}
+
+// fakeHC makes hc report one herdr-core Claude terminal, t7.
+func fakeHC(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	list := `{"hidden_finished":0,"machines":[],"terminals":[{"address":"t7","agent":"claude-code","cwd":"/home/u/proj","state":"live","status":"idle","where":"proj / 1"}]}`
+	script := "#!/bin/sh\ntest \"$HC_SOCKET\" = /run/test-core.sock || exit 4\nprintf '%s\\n' '" + list + "'\n"
+	if e := os.WriteFile(filepath.Join(dir, "hc"), []byte(script), 0700); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("HC_BIN", filepath.Join(dir, "hc"))
+}
+
+func TestCoreTerminalRegistersWithBackendHints(t *testing.T) {
+	fakeHerdr(t)
+	fakeHC(t)
+	home, b, ctx := receiverSetup(t)
+	socket := filepath.Join(home, "parent.sock")
+	bindHistory(t, home, socket, "token", "core-conversation")
+	// A stale herdr pane variable must not win over the backend that sees Claude.
+	locations := []identity.Location{{Backend: identity.BackendHerdr, Pane: "w9:p9"}, {Backend: identity.BackendCore, Pane: "t7", Session: "/run/test-core.sock"}}
+	c := &child{home: home, socket: socket, token: "token", instance: "core-inst", endpoint: "/tmp/core-endpoint", locations: locations, active: map[string]bool{}}
+	if e := c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	d, e := b.Store.Read(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := d.Sessions["core-conversation"]
+	if s.Pane != "t7" || s.Name != "proj" || s.Hints["backend"] != identity.BackendCore || s.Hints["hc_socket"] != "/run/test-core.sock" || s.Hints["herdr_session"] != "" {
+		t.Fatalf("core registration: %+v", s)
+	}
+	// The classic pane alone is still registered through herdr classic.
+	bindHistory(t, home, socket, "token", "classic-conversation")
+	c = &child{home: home, socket: socket, token: "token", instance: "classic-inst", endpoint: "/tmp/classic-endpoint", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "test-pane"}, {Backend: identity.BackendCore, Pane: "t7", Session: "/run/test-core.sock"}}, active: map[string]bool{}}
+	if e = c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	d, _ = b.Store.Read(ctx)
+	s = d.Sessions["classic-conversation"]
+	if s.Pane != "test-pane" || s.Hints["backend"] != identity.BackendHerdr {
+		t.Fatalf("classic registration: %+v", s)
 	}
 }

@@ -25,6 +25,9 @@ import (
 )
 
 const MinHerdr = "0.9.3"
+
+// MinCore is the oldest herdr-core (hc) release verified with herd-msg.
+const MinCore = "0.1.22"
 const MinCodex = "0.157.1"
 
 // A plain launch starts an absent daemon; explicit remote requires it already running.
@@ -91,6 +94,31 @@ func Version(raw string) string {
 	}
 	return ""
 }
+
+// unregisteredCore lists local herdr-core Claude terminals with no registered
+// receiver. They started before the receiver supported herdr-core, or their
+// plugin failed to load.
+func unregisteredCore(ctx context.Context, d *store.Data) []string {
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	terminals, e := identity.CoreClaudeTerminals(probe)
+	if e != nil {
+		return nil
+	}
+	registered := map[string]bool{}
+	for _, s := range d.Sessions {
+		if s.Harness == "claude" && s.Generation != "" && !s.Tombstone && identity.Backend(s) == identity.BackendCore {
+			registered[s.Pane] = true
+		}
+	}
+	missing := []string{}
+	for _, t := range terminals {
+		if !registered[t] {
+			missing = append(missing, t)
+		}
+	}
+	return missing
+}
 func ShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 func Doctor(ctx context.Context, o Options) Report {
 	r := Report{OK: true, Checks: []Check{}}
@@ -120,9 +148,32 @@ func Doctor(ctx context.Context, o Options) Report {
 	user := strconv.Itoa(os.Getuid())
 	s, e := run("loginctl", "show-user", user, "--property=Linger", "--value")
 	add("linger", e == nil && s == "yes", "linger: "+s, "loginctl enable-linger "+user)
-	s, e = run("herdr", "--version")
-	v := Version(s)
-	add("herdr-version", e == nil && AtLeast(v, MinHerdr), "herdr "+v+"; minimum "+MinHerdr, "herdr update")
+	// Each installed terminal backend is checked; either one is enough.
+	herdr, herdrErr := setup.Find(ctx, "herdr")
+	hc, hcErr := identity.HC()
+	var v string
+	if herdrErr == nil {
+		s, e = run(herdr, "--version")
+		v = Version(s)
+		add("herdr-version", e == nil && AtLeast(v, MinHerdr), "herdr "+v+"; minimum "+MinHerdr, "herdr update")
+	}
+	if hcErr == nil {
+		s, e = run(hc, "--version")
+		v = Version(s)
+		detail := "herdr-core hc " + v + "; minimum " + MinCore
+		if _, serverErr := run(hc, "server", "status", "--json"); serverErr != nil {
+			detail += "; core server not running, so no herdr-core terminals are observed"
+		}
+		add("herdr-core-version", e == nil && AtLeast(v, MinCore), detail, "hc update")
+		if o.Data != nil {
+			if missing := unregisteredCore(ctx, o.Data); len(missing) > 0 {
+				add("herdr-core-receivers", true, "herdr-core Claude terminals without a receiver: "+strings.Join(missing, ", ")+"; restart those Claude sessions (or reconnect the herd-msg MCP server) to receive mail", "")
+			}
+		}
+	}
+	if herdrErr != nil && hcErr != nil {
+		add("terminal-backend", false, "neither herdr nor herdr-core (hc) is installed", "install herdr "+MinHerdr+" or newer, or herdr-core "+MinCore+" or newer")
+	}
 	var ce error
 	var probe context.Context
 	var cancel context.CancelFunc

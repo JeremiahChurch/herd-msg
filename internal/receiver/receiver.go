@@ -72,14 +72,16 @@ func Call(ctx context.Context, path string, q Control) (Reply, error) {
 }
 
 type child struct {
-	home, socket, token, endpoint, instance, pane, herdr string
-	op                                                   sync.Mutex
-	mu                                                   sync.Mutex
-	status                                               Status
-	session                                              store.Session
-	bindingKey                                           string
-	active                                               map[string]bool
-	pollToken, pollBinding                               string
+	home, socket, token, endpoint, instance string
+	// locations are the candidate panes from the environment, herdr classic first.
+	locations              []identity.Location
+	op                     sync.Mutex
+	mu                     sync.Mutex
+	status                 Status
+	session                store.Session
+	bindingKey             string
+	active                 map[string]bool
+	pollToken, pollBinding string
 }
 
 func (c *child) state() Status {
@@ -153,13 +155,17 @@ func (c *child) sync(ctx context.Context) error {
 	if fingerprint(string(encoded)) != key {
 		return nil
 	}
-	a, e := identity.Pane(ctx, store.Session{Pane: c.pane, Hints: map[string]string{"herdr_session": c.herdr}})
+	a, loc, e := c.locate(ctx)
 	if e != nil {
 		return e
 	}
-	name := identity.Name(ctx, a, c.herdr)
+	name := identity.Name(ctx, a, loc.Session)
 	makeSession := func(b Binding) store.Session {
-		return store.Session{ID: b.ID, Name: name, Harness: "claude", State: "live", Pane: c.pane, Outstanding: []string{}, Hints: map[string]string{"endpoint": c.endpoint, "instance": c.instance, "transcript": b.Transcript, "cwd": b.Cwd, "herdr_session": c.herdr}}
+		hints := loc.Hints()
+		for k, v := range map[string]string{"endpoint": c.endpoint, "instance": c.instance, "transcript": b.Transcript, "cwd": b.Cwd} {
+			hints[k] = v
+		}
+		return store.Session{ID: b.ID, Name: name, Harness: "claude", State: "live", Pane: loc.Pane, Outstanding: []string{}, Hints: hints}
 	}
 	alive := func(s store.Session) bool {
 		path := s.Hints["endpoint"]
@@ -255,6 +261,27 @@ func (c *child) sync(ctx context.Context) error {
 	c.mu.Unlock()
 	return nil
 }
+
+// locate keeps the first environment location whose backend observes this
+// Claude session. A herdr-core server started inside a herdr pane (or the
+// reverse) can leave both variables set; only one of them sees the process.
+func (c *child) locate(ctx context.Context) (identity.Agent, identity.Location, error) {
+	locations := c.locations
+	if len(locations) == 0 {
+		locations = []identity.Location{{Backend: identity.BackendHerdr}}
+	}
+	var first error
+	for _, loc := range locations {
+		a, e := identity.Pane(ctx, store.Session{Pane: loc.Pane, Hints: loc.Hints()})
+		if e == nil {
+			return a, loc, nil
+		}
+		if first == nil {
+			first = e
+		}
+	}
+	return identity.Agent{}, identity.Location{}, first
+}
 func notSent(reason string) broker.Result {
 	return broker.Result{Outcome: broker.NotSent, Class: "precondition_race", Proof: "no parent user bytes written: " + reason}
 }
@@ -334,7 +361,7 @@ func Run(ctx context.Context, home string, in io.Reader, out, errOut io.Writer) 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &child{home: home, socket: socket, token: token, instance: store.Random(), pane: os.Getenv("HERDR_PANE_ID"), herdr: os.Getenv("HERDR_SESSION"), active: map[string]bool{}}
+	c := &child{home: home, socket: socket, token: token, instance: store.Random(), locations: identity.Locations(), active: map[string]bool{}}
 	stdio := make(chan error, 1)
 	go func() { stdio <- mcp(in, out); cancel() }()
 	var owner *os.File

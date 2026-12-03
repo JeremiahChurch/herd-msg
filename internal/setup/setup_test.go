@@ -274,3 +274,33 @@ func TestServicePreservesInstalledHomesAndResolvedToolPaths(t *testing.T) {
 		}
 	}
 }
+
+// A herdr-core-only machine installs without the herdr classic viewer, and
+// uninstall does not need herdr either.
+func TestCoreOnlyInstallSkipsHerdrViewer(t *testing.T) {
+	p, source := fixture(t)
+	bin := filepath.Join(p.Home, "fake-bin")
+	if e := os.Remove(filepath.Join(bin, "herdr")); e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	if _, e := installFixture(ctx, source); e == nil || !strings.Contains(e.Error(), "herdr-core") {
+		t.Fatal("install without any terminal backend", e)
+	}
+	if e := os.WriteFile(filepath.Join(bin, "hc"), []byte("#!/bin/sh\necho 'hc 0.1.22'\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	r, e := installFixture(ctx, source)
+	if e != nil || !r.Installed {
+		t.Fatal(r, e)
+	}
+	if _, e = os.Stat(filepath.Join(p.Home, "herdr")); !os.IsNotExist(e) {
+		t.Fatal("herdr viewer linked without herdr")
+	}
+	if !strings.Contains(strings.Join(r.Notes, " "), "herd-msg watch") {
+		t.Fatal("missing viewer note", r.Notes)
+	}
+	if _, e = Remove(ctx, false); e != nil {
+		t.Fatal(e)
+	}
+}

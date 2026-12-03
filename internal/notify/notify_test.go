@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -253,5 +254,41 @@ func TestStartupFailurePreservesUnrelatedAlertHistory(t *testing.T) {
 	}
 	if calls != 1 || state.Sent["link/node-b"] != original.Sent["link/node-b"] || !state.Down["link/node-b"].Equal(original.Down["link/node-b"]) {
 		t.Fatal("startup erased unrelated outage state", calls, state)
+	}
+}
+
+// Without a herdr classic server the sweep stops at the first alert, keeps it
+// pending, and sends it once a server appears.
+func TestMissingHerdrServerDefersAlertsQuietly(t *testing.T) {
+	bin := t.TempDir()
+	log := filepath.Join(bin, "log")
+	if e := os.WriteFile(filepath.Join(bin, "herdr"), []byte("#!/bin/sh\necho \"$*\" >> '"+log+"'\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(bin, "herdr.sock"))
+	now := time.Now()
+	d := store.Empty()
+	for _, id := range []string{"a", "b"} {
+		d.Messages[id] = &store.Message{ID: id, Origin: "node-a", State: states.Dead}
+	}
+	n := Notifier{Path: filepath.Join(t.TempDir(), "alerts.json")}
+	if e := n.Sweep(context.Background(), d, now); !errors.Is(e, ErrUnavailable) {
+		t.Fatal(e)
+	}
+	if _, e := os.Stat(log); !os.IsNotExist(e) {
+		t.Fatal("ran herdr without a server")
+	}
+	l, e := net.Listen("unix", filepath.Join(bin, "herdr.sock"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.Close()
+	if e = n.Sweep(context.Background(), d, now); e != nil {
+		t.Fatal(e)
+	}
+	b, _ := os.ReadFile(log)
+	if strings.Count(string(b), "notification show") != 2 {
+		t.Fatal("deferred alerts not sent", string(b))
 	}
 }
