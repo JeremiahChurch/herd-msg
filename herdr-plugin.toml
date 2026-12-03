@@ -1,3 +1,5 @@
+# The Messages overlay is herdr classic only. With herdr-core, run `herd-msg watch`
+# in a terminal of its own.
 id = "herd-msg"
 name = "Herd Messages"
 version = "0.1.0"

@@ -1,7 +1,8 @@
 # herd-msg
 
 Durable mailbox messaging between Claude Code, Codex, and opted-in Muse sessions in
-[herdr](https://herdr.dev), on one machine or across SSH machines, without typing into panes.
+[herdr](https://herdr.dev) (the classic `herdr` server, herdr-core's `hc`, or both at
+once), on one machine or across SSH machines, without typing into panes.
 
 ## Why
 
@@ -37,7 +38,8 @@ linking machines or enabling auto-run.
 
 ## Quick start
 
-Requirements: Linux amd64 with a systemd user manager, herdr 0.9.3 or newer, Go
+Requirements: Linux amd64 with a systemd user manager, herdr 0.9.3 or newer or
+herdr-core (`hc`) 0.1.22 or newer (either one, or both), Go
 1.26.4 or newer to build, and Claude Code 2.1.311 or newer (setup installs its
 receiver plugin and currently stops if `claude` is missing). Codex 0.157.1 or newer,
 attached to its app-server daemon, is optional; Muse Code 1.4.14 is optional and
@@ -143,6 +145,44 @@ old conversation; the verified live send did not appear in the replacement
 terminal. Confirm the intended new conversation in `herd-msg peers` before using
 its name. Accepted input alone does not prove a terminal is open.
 
+## herdr classic and herdr-core
+
+herd-msg works with herdr classic (the `herdr` server), herdr-core (the `hc` CLI
+used by the Herdr desktop app), or both on the same machine. Each session picks its
+backend from its own environment: a Claude receiver in a herdr classic pane uses
+`HERDR_PANE_ID` and `HERDR_SESSION`, and one in a herdr-core terminal uses
+`HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`. If both are set, the receiver keeps the
+backend that actually sees its Claude process. The session records a backend hint,
+so a herdr classic pane such as `w1X2:p1` and a herdr-core terminal such as `t7`
+never collide. Mail flows between the two backends and across linked machines,
+whichever backend each machine runs.
+
+`herd-msg peers --json` adds a `backend` field (`herdr` or `herdr-core`) for
+sessions with a pane. A herdr-core Claude session is named after the terminal's
+name, then its `herd-msg.name` or `name` label, then its desktop space (the part of
+`where` before ` / `), then its folder, and finally its address. Rename one with
+`hc label t7 herd-msg.name=reviewer`. Working, blocked and not yet reported
+terminals hold mail, as herdr classic panes do.
+
+The broker follows `hc events` for prompt delivery and still resyncs on its usual
+schedule. It finds `hc` on PATH, then in `~/.local/bin`; `HC_BIN` overrides it.
+Saved machines come from `herdr machine list` and `hc machine ls`; entries with the
+same SSH target merge, so `link` accepts either backend's name.
+
+herdr-core has no notification command. The broker sends alerts through herdr
+classic when its server is running. Otherwise it logs once and keeps the alerts in
+`doctor` and `status`; they are sent when a herdr classic server appears. The
+Messages overlay pane is herdr classic only. With herdr-core, run `herd-msg watch`
+in a terminal of its own.
+
+Claude sessions started before this release run the older receiver, which cannot
+see herdr-core terminals. `herd-msg doctor` lists such terminals under
+`herdr-core-receivers`. Restart them, or reconnect the herd-msg MCP server with
+`/mcp`, to receive mail. Codex needs no change: it receives through its app-server
+daemon in either backend. herdr-core does not report Codex thread IDs, so Codex
+sessions in herdr-core terminals show no terminal and cannot be reported as
+detached. Muse discovery remains herdr classic only.
+
 ## Mail cleanup and delivery pacing
 
 Automatic cleanup runs on startup and every ten minutes. These JSON config keys
@@ -202,8 +242,9 @@ truncation, which is reported in health and retried at the next sweep.
 
 ## SSH links and peers
 
-Run `herd-msg link '<saved herdr machine label>'` as the operator after installing
-herd-msg on both machines. It reads saved routes from `herdr machine list --json`,
+Run `herd-msg link '<saved machine label>'` as the operator after installing
+herd-msg on both machines. It reads saved routes from `herdr machine list --json`
+and `hc machine ls --json`,
 records an absolute executable path, exchanges a private link key, and tests both
 directions. Addresses use the peer's declared machine name printed by `link`,
 which can differ from its saved herdr label. Set the local name before mailbox
@@ -280,7 +321,7 @@ a stall print a retry command with their `--id`. Read the dump with
 
 ## Install and remove
 
-Linux amd64, a running systemd user manager, herdr 0.9.3 or newer and Claude Code 2.1.311 or newer
+Linux amd64, a running systemd user manager, herdr 0.9.3 or newer or herdr-core 0.1.22 or newer, and Claude Code 2.1.311 or newer
 are required; setup stops without `claude`. Attached Codex 0.157.1 or newer is
 optional, but `doctor` always checks Codex and reports failures when it is absent. Build with Go 1.26.4 or newer.
 Claude 2.1.311 is the oldest version with verified live delivery; older versions
@@ -294,7 +335,7 @@ scripts/deploy.sh '<saved herdr machine label>'
 ```
 
 `make install` builds and runs setup as the operator. Setup installs the binary in
-`~/.local/bin`, links the herdr viewer, registers the local Claude marketplace and
+`~/.local/bin`, links the herdr viewer when herdr classic is installed, registers the local Claude marketplace and
 receiver plugin, installs the Codex skill, and enables `herd-msg.service` under
 systemd. Restart Claude sessions to load the new receiver. The viewer's Open
 Messages action has no key binding. `make dist` creates
@@ -342,7 +383,8 @@ are retained for seven days by default (`retention_seconds`). No regex scrubbing
 secure erasure is promised. Purge cannot erase backups or already delivered copies.
 
 Run `herd-msg doctor` or `herd-msg doctor --json`. It checks service activity,
-persistent unit, linger, herdr version, Codex through its interactive PATH and socket,
+persistent unit, linger, the version of each installed terminal backend (herdr
+classic, herdr-core, or both; either one passes), Codex through its interactive PATH and socket,
 Claude plugin, skill, detached sessions, and each linked machine independently.
 The broker probes at startup and every ten minutes. A failed harness check pauses
 that harness while other delivery continues. Dead mail and paused drivers notify through herdr. Uncertain input notifies after
