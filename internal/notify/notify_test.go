@@ -16,6 +16,7 @@ import (
 )
 
 func TestNotificationDedupSurvivesRestartAndClearsAfterRecovery(t *testing.T) {
+	fakeHerdrServer(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	bin := filepath.Join(home, "bin")
@@ -291,4 +292,21 @@ func TestMissingHerdrServerDefersAlertsQuietly(t *testing.T) {
 	if strings.Count(string(b), "notification show") != 2 {
 		t.Fatal("deferred alerts not sent", string(b))
 	}
+}
+
+// fakeHerdrServer stands in for a running herdr classic server, which the
+// notifier requires before it runs the fake herdr command.
+func fakeHerdrServer(t *testing.T) {
+	t.Helper()
+	dir, e := os.MkdirTemp("", "hs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	l, e := net.Listen("unix", filepath.Join(dir, "herdr.sock"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { l.Close() })
+	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(dir, "herdr.sock"))
 }
