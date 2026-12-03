@@ -242,3 +242,30 @@ func TestPublicSessionsCarryOnlyTheBackendHint(t *testing.T) {
 		t.Fatal("unknown backend value passed through")
 	}
 }
+
+func TestCoreTargetsKeepTheirSSHPort(t *testing.T) {
+	for in, want := range map[string]string{
+		"jc-devbox":            "jc-devbox",
+		"user@host":            "user@host",
+		"user@10.0.0.7:2222":   "ssh://user@10.0.0.7:2222",
+		"host:22":              "ssh://host:22",
+		"[::1]:2200":           "ssh://[::1]:2200",
+		"ssh://user@host:2222": "ssh://user@host:2222",
+		"host:path":            "host:path",
+	} {
+		if got := sshTarget(in); got != want {
+			t.Fatalf("%q: got %q want %q", in, got, want)
+		}
+	}
+	m, e := parseCoreMachines([]byte(`{"machines":[{"id":"a","name":"vps","target":"me@10.0.0.7:2222"}]}`))
+	if e != nil || m[0].Target != "ssh://me@10.0.0.7:2222" {
+		t.Fatal(m, e)
+	}
+}
+
+func TestAncestorsIncludeParent(t *testing.T) {
+	a := Ancestors(os.Getpid())
+	if a[os.Getpid()] != 0 || a[os.Getppid()] != 1 {
+		t.Fatal(a)
+	}
+}

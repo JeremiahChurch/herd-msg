@@ -262,25 +262,66 @@ func (c *child) sync(ctx context.Context) error {
 	return nil
 }
 
-// locate keeps the first environment location whose backend observes this
-// Claude session. A herdr-core server started inside a herdr pane (or the
-// reverse) can leave both variables set; only one of them sees the process.
+// locate picks the environment location whose backend observes this Claude
+// session. A herdr-core server started inside a herdr pane (or the reverse) can
+// leave both variables set, and both panes may run some Claude. With more than
+// one observed candidate, the one whose pane processes are the nearest
+// ancestors of this receiver wins; without process evidence, herdr classic
+// stays first. Each candidate gets its own share of the time budget, so a slow
+// backend cannot starve the other.
 func (c *child) locate(ctx context.Context) (identity.Agent, identity.Location, error) {
 	locations := c.locations
 	if len(locations) == 0 {
 		locations = []identity.Location{{Backend: identity.BackendHerdr}}
 	}
+	type found struct {
+		agent identity.Agent
+		loc   identity.Location
+	}
+	observed := []found{}
 	var first error
-	for _, loc := range locations {
-		a, e := identity.Pane(ctx, store.Session{Pane: loc.Pane, Hints: loc.Hints()})
+	for i, loc := range locations {
+		call, cancel := context.WithTimeout(ctx, share(ctx, len(locations)-i+1))
+		a, e := identity.Pane(call, store.Session{Pane: loc.Pane, Hints: loc.Hints()})
+		cancel()
 		if e == nil {
-			return a, loc, nil
-		}
-		if first == nil {
+			observed = append(observed, found{a, loc})
+		} else if first == nil {
 			first = e
 		}
 	}
-	return identity.Agent{}, identity.Location{}, first
+	if len(observed) == 0 {
+		return identity.Agent{}, identity.Location{}, first
+	}
+	if len(observed) == 1 {
+		return observed[0].agent, observed[0].loc, nil
+	}
+	ancestors := identity.Ancestors(os.Getpid())
+	best, bestDepth := 0, -1
+	for i, f := range observed {
+		call, cancel := context.WithTimeout(ctx, share(ctx, len(observed)-i+1))
+		pids, e := f.loc.PIDs(call)
+		cancel()
+		if e != nil {
+			continue
+		}
+		for _, pid := range pids {
+			if depth, ok := ancestors[pid]; ok && (bestDepth < 0 || depth < bestDepth) {
+				best, bestDepth = i, depth
+			}
+		}
+	}
+	return observed[best].agent, observed[best].loc, nil
+}
+
+// share divides the time left on ctx between the remaining calls. Callers
+// count one extra share for the registration that follows.
+func share(ctx context.Context, remaining int) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok || remaining < 1 {
+		return time.Second
+	}
+	return time.Until(deadline) / time.Duration(remaining)
 }
 func notSent(reason string) broker.Result {
 	return broker.Result{Outcome: broker.NotSent, Class: "precondition_race", Proof: "no parent user bytes written: " + reason}

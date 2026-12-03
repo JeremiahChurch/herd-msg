@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -237,6 +238,91 @@ func CoreClaudeTerminals(ctx context.Context) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// PIDs lists processes that run in this location's pane: the terminal's own
+// process and its foreground processes.
+func (l Location) PIDs(ctx context.Context) ([]int, error) {
+	if l.Backend == BackendCore {
+		cmd, e := hcCommand(ctx, l.Session, "get", l.Pane, "--json")
+		if e != nil {
+			return nil, e
+		}
+		b, e := cmd.Output()
+		if e != nil {
+			return nil, e
+		}
+		var t struct {
+			PID        int `json:"pid"`
+			Foreground *struct {
+				PID int `json:"pid"`
+			} `json:"foreground"`
+		}
+		if e = json.Unmarshal(b, &t); e != nil {
+			return nil, e
+		}
+		out := []int{t.PID}
+		if t.Foreground != nil {
+			out = append(out, t.Foreground.PID)
+		}
+		return out, nil
+	}
+	args := []string{}
+	if l.Session != "" {
+		args = append(args, "--session", l.Session)
+	}
+	args = append(args, "pane", "process-info", "--pane", l.Pane)
+	b, e := exec.CommandContext(ctx, "herdr", args...).Output()
+	if e != nil {
+		return nil, e
+	}
+	var r struct {
+		Result struct {
+			Process struct {
+				Pane  string `json:"pane_id"`
+				Group int    `json:"foreground_process_group_id"`
+				PIDs  []struct {
+					PID int `json:"pid"`
+				} `json:"foreground_processes"`
+			} `json:"process_info"`
+		} `json:"result"`
+	}
+	if e = json.Unmarshal(b, &r); e != nil {
+		return nil, e
+	}
+	out := []int{r.Result.Process.Group}
+	for _, p := range r.Result.Process.PIDs {
+		out = append(out, p.PID)
+	}
+	return out, nil
+}
+
+// Ancestors maps each ancestor of pid (including pid) to its distance from it.
+func Ancestors(pid int) map[int]int {
+	out := map[int]int{}
+	for depth := 0; pid > 1 && depth < 256; depth++ {
+		if _, seen := out[pid]; seen {
+			break
+		}
+		out[pid] = depth
+		b, e := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+		if e != nil {
+			break
+		}
+		// The command name can contain spaces and parentheses; fields follow the last ')'.
+		i := strings.LastIndexByte(string(b), ')')
+		if i < 0 {
+			break
+		}
+		fields := strings.Fields(string(b[i+1:]))
+		if len(fields) < 2 {
+			break
+		}
+		if pid, e = strconv.Atoi(fields[1]); e != nil {
+			break
+		}
+	}
+	return out
 }
 func corePane(ctx context.Context, s store.Session) (Agent, error) {
 	terminals, e := CoreTerminals(ctx, s.Hints["hc_socket"])

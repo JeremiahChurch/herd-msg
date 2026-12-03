@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -386,5 +387,59 @@ func TestCoreTerminalRegistersWithBackendHints(t *testing.T) {
 	s = d.Sessions["classic-conversation"]
 	if s.Pane != "test-pane" || s.Hints["backend"] != identity.BackendHerdr {
 		t.Fatalf("classic registration: %+v", s)
+	}
+}
+
+// fakeBoth makes herdr classic and herdr-core each report a Claude in the
+// receiver's candidate panes. herdrBody runs for herdr pane process-info.
+func fakeBoth(t *testing.T, herdrAgents, herdrProcess, hcGetPID string) {
+	t.Helper()
+	dir := t.TempDir()
+	herdr := "#!/bin/sh\ncase \"$*\" in\n *process-info*) " + herdrProcess + ";;\n *) " + herdrAgents + ";;\nesac\n"
+	list := `{"machines":[],"terminals":[{"address":"t7","agent":"claude-code","cwd":"/home/u/proj","state":"live","status":"idle","where":"proj / 1"}]}`
+	hc := "#!/bin/sh\ncase \"$1\" in\n get) printf '{\"pid\":" + hcGetPID + "}\\n';;\n *) printf '%s\\n' '" + list + "';;\nesac\n"
+	for name, body := range map[string]string{"herdr": herdr, "hc": hc} {
+		if e := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("HC_BIN", filepath.Join(dir, "hc"))
+}
+
+func TestBothBackendsObservingClaudePreferTheReceiversAncestor(t *testing.T) {
+	agents := `printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","agent":"claude","agent_status":"working"}]}}'`
+	unrelated := `printf '%s\n' '{"result":{"process_info":{"pane_id":"w1:p1","foreground_process_group_id":999999,"foreground_processes":[{"pid":999998}]}}}'`
+	// The test process stands in for Claude, the receiver's parent.
+	fakeBoth(t, agents, unrelated, strconv.Itoa(os.Getpid()))
+	home, b, ctx := receiverSetup(t)
+	socket := filepath.Join(home, "parent.sock")
+	bindHistory(t, home, socket, "token", "conversation")
+	c := &child{home: home, socket: socket, token: "token", instance: "i", endpoint: "/tmp/e", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "w1:p1"}, {Backend: identity.BackendCore, Pane: "t7"}}, active: map[string]bool{}}
+	if e := c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	d, _ := b.Store.Read(ctx)
+	if s := d.Sessions["conversation"]; s.Pane != "t7" || s.Hints["backend"] != identity.BackendCore {
+		t.Fatalf("unrelated herdr classic Claude won: %+v", s)
+	}
+}
+
+func TestSlowHerdrClassicDoesNotStarveCoreRegistration(t *testing.T) {
+	fakeBoth(t, "exec sleep 5", "exec sleep 5", "1")
+	home, b, ctx := receiverSetup(t)
+	socket := filepath.Join(home, "parent.sock")
+	bindHistory(t, home, socket, "token", "conversation")
+	c := &child{home: home, socket: socket, token: "token", instance: "i", endpoint: "/tmp/e", locations: []identity.Location{{Backend: identity.BackendHerdr, Pane: "w1:p1"}, {Backend: identity.BackendCore, Pane: "t7"}}, active: map[string]bool{}}
+	start := time.Now()
+	if e := c.sync(ctx); e != nil {
+		t.Fatal(e)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("registration waited for the slow backend", time.Since(start))
+	}
+	d, _ := b.Store.Read(ctx)
+	if s := d.Sessions["conversation"]; s.Pane != "t7" {
+		t.Fatalf("core terminal did not register: %+v", s)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os/exec"
+	"regexp"
 )
 
 type Machine struct {
@@ -82,9 +83,22 @@ func parseCoreMachines(data []byte) ([]Machine, error) {
 	out := []Machine{}
 	for _, m := range r.Machines {
 		// A via machine's target is a command, not an SSH destination.
-		out = append(out, Machine{ID: m.ID, Label: m.Name, Target: m.Target, Enabled: !m.Via})
+		out = append(out, Machine{ID: m.ID, Label: m.Name, Target: sshTarget(m.Target), Enabled: !m.Via})
 	}
 	return out, nil
+}
+
+// hostPort matches an hc destination with an explicit port, such as
+// user@10.0.0.7:2222 or [::1]:2222. OpenSSH reads host:port as a host name.
+var hostPort = regexp.MustCompile(`^([^@\s/]+@)?([^:@\[\]\s/]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})$`)
+
+// sshTarget keeps an hc destination's port by rewriting it as an ssh:// URI,
+// which OpenSSH accepts wherever it takes a destination.
+func sshTarget(target string) string {
+	if hostPort.MatchString(target) {
+		return "ssh://" + target
+	}
+	return target
 }
 func FindMachine(machines []Machine, name string) (Machine, error) {
 	var found []Machine
