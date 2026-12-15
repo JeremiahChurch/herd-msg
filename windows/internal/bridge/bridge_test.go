@@ -275,7 +275,7 @@ func TestIncomingPeerHeldUntilOperatorRelease(t *testing.T) {
 		t.Fatal(e)
 	}
 	now := time.Now().UTC()
-	message := store.Message{ID: broker.NewID(now), Origin: "test-wsl", Sender: "test-wsl-sender", SenderID: "wsl-session", Address: "windows-session@windows-receiver", Recipient: "windows-session", Destination: "windows-receiver", Body: "held test", Created: now}
+	message := store.Message{ID: broker.NewID(now), Origin: "test-wsl", Sender: "test-wsl-sender", SenderID: "windows-session", Address: "windows-session@windows-receiver", Recipient: "windows-session", Destination: "windows-receiver", Body: "held test", Created: now}
 	r, e := s.B.PeerCall(ctx, "accept", broker.PeerRequest{Protocol: 1, Machine: "test-wsl", Key: k, Message: &message})
 	if e != nil {
 		t.Fatal(e)
@@ -289,6 +289,9 @@ func TestIncomingPeerHeldUntilOperatorRelease(t *testing.T) {
 	if m.State != states.Held || len(m.Attempts) != 0 {
 		t.Fatalf("incoming mail escaped hold: %s", m.State)
 	}
+	if v, e := s.Handle(ctx, wire.Request{Verb: "read", Binding: key, ID: message.ID}); e == nil || v != nil {
+		t.Fatal("unreleased incoming mail was readable")
+	}
 	if _, e = s.Handle(ctx, wire.Request{Verb: "release", Binding: key, ID: message.ID}); e == nil {
 		t.Fatal("agent released mail")
 	}
@@ -299,7 +302,108 @@ func TestIncomingPeerHeldUntilOperatorRelease(t *testing.T) {
 	if next(t, s, key) == nil {
 		t.Fatal("released mail not offered")
 	}
+	if _, e := s.Handle(ctx, wire.Request{Verb: "read", Binding: key, ID: message.ID}); e != nil {
+		t.Fatal("released and admitted mail was unreadable", e)
+	}
 }
+
+func TestReadPreservesOutgoingStatusDuringOperatorHold(t *testing.T) {
+	s, sender := setup(t)
+	receiver := strings.Repeat("b", 64)
+	bind(t, s, sender, "sender", "desktop", "idle")
+	bind(t, s, receiver, "receiver", "desktop", "idle")
+	id := broker.NewID(time.Now())
+	if _, err := s.Handle(ctx, wire.Request{Verb: "send", Binding: sender, ID: id, To: "receiver", Body: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if next(t, s, receiver) == nil {
+		t.Fatal("no incoming offer")
+	}
+	if _, err := s.B.Kill(ctx, true, broker.Caller{ID: "operator"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Handle(ctx, wire.Request{Verb: "read", Binding: sender, ID: id}); err != nil {
+		t.Fatal("outgoing status was hidden", err)
+	}
+	if v, err := s.Handle(ctx, wire.Request{Verb: "read", Binding: receiver, ID: id}); err == nil || v != nil {
+		t.Fatal("operator hold allowed incoming retrieval")
+	}
+	if _, err := s.B.Kill(ctx, false, broker.Caller{ID: "operator"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Handle(ctx, wire.Request{Verb: "read", Binding: receiver, ID: id}); err != nil {
+		t.Fatal("authorized incoming retrieval failed", err)
+	}
+}
+
+func TestJournalFollowsBrokerRetentionAndPreservesRecovery(t *testing.T) {
+	home := t.TempDir()
+	s, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.B.Close() }()
+	key := strings.Repeat("a", 64)
+	bind(t, s, key, "desktop", "desktop", "idle")
+	old := send(t, s, "desktop")
+	first := next(t, s, key)
+	if first == nil {
+		t.Fatal("no first offer")
+	}
+	if _, err := s.Handle(ctx, wire.Request{Verb: "acknowledge", Binding: key, Attempt: first.Attempt}); err != nil {
+		t.Fatal(err)
+	}
+	send(t, s, "desktop")
+	pending := next(t, s, key)
+	if pending == nil {
+		t.Fatal("no pending offer")
+	}
+	if err := s.B.Store.Update(ctx, func(d *store.Data) error {
+		m, err := d.Find(old.ID)
+		if err != nil {
+			return err
+		}
+		m.TerminalAt = time.Now().Add(-8 * 24 * time.Hour)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.B.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.home = filepath.Join(home, "missing-journal-directory")
+	if _, err := s.Handle(ctx, wire.Request{Verb: "current", Binding: key}); err == nil {
+		t.Fatal("journal cleanup failure was hidden")
+	}
+	s.home = home
+	if _, err := s.Handle(ctx, wire.Request{Verb: "current", Binding: key}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "windows-delivery.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved journal
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := saved.Issued[first.Attempt]; ok || len(saved.Receipts) != 0 {
+		t.Fatal("retired delivery history remained on disk")
+	}
+	if _, ok := saved.Issued[pending.Attempt]; !ok {
+		t.Fatal("pending delivery history was removed")
+	}
+	s.B.Close()
+	s, err = New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind(t, s, key, "desktop", "desktop", "idle")
+	if resumed := next(t, s, key); resumed == nil || resumed.Attempt != pending.Attempt {
+		t.Fatal("restart lost the pending delivery", resumed)
+	}
+}
+
 func TestJournalFailureDoesNotOffer(t *testing.T) {
 	s, key := setup(t)
 	bind(t, s, key, "session", "desktop", "idle")

@@ -1,7 +1,7 @@
-ready: 0.3.1
+ready: 0.3.2
 
-1. In Claude Desktop, open **Settings > Extensions > Advanced settings > Install Extension** and select `C:\Users\jerem\Downloads\herd-windows-desktop-0.3.1.mcpb`. Keep the defaults and keep **Herd Windows Receiver On**. Expect version **0.3.1**. Then restart Claude. The new receiver replaces an older bridge by itself.
-2. Open a fresh **Chat** and ask: **Call herd_status and show receiver_version, bridge_version, address and client_name.** Approve the tool prompt. Expect `receiver_version=0.3.1`, `bridge_version=0.3.1`, address `windows-desktop-jc@windows-receiver`, and the Desktop client name.
+1. In Claude Desktop, open **Settings > Extensions > Advanced settings > Install Extension** and select `C:\Users\jerem\Downloads\herd-windows-desktop-0.3.2.mcpb`. Keep the defaults and keep **Herd Windows Receiver On**. Expect version **0.3.2**. Then restart Claude. The new receiver replaces an older bridge by itself.
+2. Open a fresh **Chat** and ask: **Call herd_status and show receiver_version, bridge_version, address and client_name.** Approve the tool prompt. Expect `receiver_version=0.3.2`, `bridge_version=0.3.2`, address `windows-desktop-jc@windows-receiver`, and the Desktop client name.
 
 ## Code tab plugin
 

@@ -101,6 +101,48 @@ func (s *Service) save() error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// Keep delivery proof for every retained attempt, including uncertain work.
+// Once broker retention removes an attempt, its journal entry is no longer used.
+func (s *Service) pruneJournal(data *store.Data) error {
+	retained := map[string]bool{}
+	for _, m := range data.Messages {
+		for _, a := range m.Attempts {
+			retained[a.ID] = true
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := journal{map[string]issued{}, map[string]json.RawMessage{}}
+	changed := false
+	for id, value := range s.journal.Issued {
+		if !retained[id] {
+			previous.Issued[id] = value
+			delete(s.journal.Issued, id)
+			changed = true
+		}
+	}
+	for id, value := range s.journal.Receipts {
+		if !retained[id] {
+			previous.Receipts[id] = value
+			delete(s.journal.Receipts, id)
+			changed = true
+		}
+	}
+	if changed {
+		if err := s.save(); err != nil {
+			for id, value := range previous.Issued {
+				s.journal.Issued[id] = value
+			}
+			for id, value := range previous.Receipts {
+				s.journal.Receipts[id] = value
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Service) Probe(context.Context) error { return nil }
 func (s *Service) SessionState(_ context.Context, session store.Session) (broker.Availability, error) {
 	s.mu.Lock()
@@ -285,6 +327,9 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.pruneJournal(data); err != nil {
+		return nil, err
+	}
 	session := data.Sessions[bound.Session]
 	if session.Hints["windows_binding"] != q.Binding || session.Generation == "" {
 		return nil, errors.New("receiver binding was replaced or cleared")
@@ -392,8 +437,13 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m.Recipient != bound.Session && m.SenderID != bound.Session {
+		outgoing := m.Origin == config.Machine && m.SenderID == bound.Session
+		incoming := m.Destination == config.Machine && m.Recipient == bound.Session
+		if !incoming && !outgoing {
 			return nil, errors.New("message does not belong to this conversation")
+		}
+		if !outgoing && m.State != states.Injected && !deliverable(m, config, time.Now()) {
+			return nil, errors.New("incoming message is not available for retrieval")
 		}
 		return m, nil
 	case "next", "inbox":

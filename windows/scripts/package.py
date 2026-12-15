@@ -9,7 +9,7 @@ import jsonschema
 root = Path(__file__).resolve().parent.parent
 dist = root / 'dist'
 home = '/home/jchurch/herd-windows-receiver/state/windows'
-VERSION = '0.3.1'
+VERSION = '0.3.2'
 # WSL can briefly run a stale copy of a program replaced at the same Windows path,
 # so each version's bridge has its own file name.
 BRIDGE = f'herd-windows-bridge-{VERSION}'

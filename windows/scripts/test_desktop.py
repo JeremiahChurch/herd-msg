@@ -13,8 +13,8 @@ import zipfile
 from interop_support import ROOT, EVIDENCE, HOME, WIN, WIN_EXE, MCP, await_condition, winpath
 
 # The production manifest resolves both executables inside the installed bundle.
-with zipfile.ZipFile(ROOT / 'dist/herd-windows-desktop-0.3.1.mcpb') as archive:
-    for name, bundled in [('herd-windows-receiver.exe', 'herd-windows-receiver.exe'), ('herd-windows-bridge', 'herd-windows-bridge-0.3.1')]:
+with zipfile.ZipFile(ROOT / 'dist/herd-windows-desktop-0.3.2.mcpb') as archive:
+    for name, bundled in [('herd-windows-receiver.exe', 'herd-windows-receiver.exe'), ('herd-windows-bridge', 'herd-windows-bridge-0.3.2')]:
         (WIN_EXE.parent / name).write_bytes(archive.read(bundled))
 bridge_binary = WIN_EXE.parent / 'herd-windows-bridge'
 

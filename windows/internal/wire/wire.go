@@ -9,7 +9,7 @@ import (
 const MaxFrame = 1 << 20
 
 // Version is shared by the Windows receiver and the WSL bridge.
-const Version = "0.3.1"
+const Version = "0.3.2"
 
 // MailboxPrefix starts every mailbox ID that a Desktop chat names for itself.
 const MailboxPrefix = "windows-"

@@ -20,7 +20,7 @@ HELPER = '/home/jchurch/compliance/bin/claude-devcontainer'
 CONTAINER = '/tmp/herd-desktop-contract'
 old_dir, new_dir = WIN / 'old extension', WIN / 'new extension'
 manifest = {}
-for label, version, folder in [('old', '0.2.0', old_dir), ('new', '0.3.1', new_dir)]:
+for label, version, folder in [('old', '0.2.0', old_dir), ('new', '0.3.2', new_dir)]:
     folder.mkdir()
     with zipfile.ZipFile(ROOT / f'dist/herd-windows-desktop-{version}.mcpb') as archive:
         manifest[label] = json.loads(archive.read('manifest.json'))
@@ -75,7 +75,7 @@ def run_sdk(config, expected):
         native.close()
         incoming.join(timeout=3)
 
-brokers = {old_dir / 'herd-windows-bridge', new_dir / 'herd-windows-bridge-0.3.1'}
+brokers = {old_dir / 'herd-windows-bridge', new_dir / 'herd-windows-bridge-0.3.2'}
 def owned_brokers():
     found = []
     for entry in Path('/proc').iterdir():
