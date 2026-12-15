@@ -1,0 +1,38 @@
+# Herd Windows Receiver
+
+The Claude Desktop extension is version 0.2.2. Its manifest includes descriptions for every configuration entry and is checked against Anthropic's official schema during packaging. Desktop setup is in [docs/windows-setup.md](docs/windows-setup.md), and remaining differences from Codex are in [docs/desktop-gaps.md](docs/desktop-gaps.md). The Desktop bundle includes its Linux bridge, starts only its dedicated application broker when absent, and reuses compatible older bridges that predate its health check. Defaulted configuration fields are optional so Anthropic's loader can resolve them without a separate saved configuration. Runtime tool schemas always encode `required` as an array.
+
+This local candidate sends durable herd-msg mail from native Windows and receives replies through an isolated WSL bridge. Codex-level delivery is not yet established in either Claude product.
+
+- Native Claude Code has a plugin child that can write its inherited inbox socket or named pipe. Delivery needs an exact native peer transcript record. The Windows transport was tested with a synthetic pipe fixture. A real Claude Code round trip remains required.
+- Claude Desktop has explicit inbox, acknowledgment, bounded wait and reply tools. It cannot wake an idle chat. The configured mailbox belongs to the extension and is shared by chats using that extension. It does not identify an individual Desktop conversation.
+- The bridge uses the existing herd-msg SQLite store, admission rules, replay protection and SSH peer protocol. It runs separately with its own home. The installed broker is untouched.
+
+Source is in `/home/jchurch/herd-windows-receiver/worktrees/windows`, on `feature/windows-receiver`. The repository has no remote. The copied upstream code and license are described in [UPSTREAM.md](UPSTREAM.md).
+
+Build requires the Python dependency in `requirements-build.txt`. The schema provenance is in [schemas/README.md](schemas/README.md). Anthropic's [manifest specification](https://github.com/anthropics/mcpb/blob/main/MANIFEST.md#user-configuration) requires a description for every user configuration entry.
+
+Build and verify from this directory:
+
+```sh
+scripts/build.sh
+GO_BIN=/home/jchurch/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.10.linux-amd64/bin/go
+"$GO_BIN" test -race ./...
+"$GO_BIN" vet ./...
+python3 scripts/test_interop.py
+python3 scripts/test_desktop.py
+```
+
+These commands use disposable WSL brokers and native Windows test processes through PowerShell and cmd. The Desktop test extracts the actual bundle into a Windows path with spaces and requires it to start and recover its own broker. It preserves test files for inspection and stops its own processes. It never contacts an installed mailbox or a real lane. Its named-pipe transcript is synthetic.
+
+The local bundles are `dist/herd-windows-claude-code.zip` and `dist/herd-windows-desktop-0.2.2.mcpb`. Neither is installed automatically. Exact JC steps are in [docs/windows-setup.md](docs/windows-setup.md).
+
+Native message offers are recorded durably before returning work. A lost response or failed socket write stays uncertain and is never automatically offered again. Explicit Desktop retrieval can return the same attempt until acknowledged. A native receipt must match the pinned conversation and first envelope line, including peer attribution. User text quoting an envelope is insufficient.
+
+SessionStart publishes the Claude Code conversation. UserPromptSubmit and tool hooks hold mail while working. PermissionRequest holds mail during permission prompts. Stop releases the working hold. Clear fences the old conversation; accepted mail does not move. A resumed conversation can confirm an older uncertain attempt without writing it again. Hooks publish lifecycle events to private WSL files even when the bridge is down. After a bridge restart, the next heartbeat restores the latest published Code binding and state. Desktop reconnects its configured application mailbox automatically. These recovery paths still require real Claude testing.
+
+The operator owns links, auto-run grants, release, resolve and kill operations. Client tools expose none of those actions. Incoming agent text cannot grant user permission. A same-account process remains inside the trust boundary, as it is in herd-msg.
+
+The native parent inbox does not accept a target conversation ID. The child revalidates binding, generation and operator holds after authentication, immediately before writing user input. A harness conversation change can still cross the final validation and write. The prototype cannot guarantee targeted delivery during that interval. Real conversation changes and permission waits remain acceptance blockers. Desktop allows one receiver process per mailbox; chats using that process still share its application mailbox.
+
+[Desktop contract checks](docs/desktop-contract.md) use Anthropic's loader and the official MCP SDK against extracted native Windows fixtures. They reproduce the old installation guard and runtime schema failures and verify the replacement without modifying a live app.

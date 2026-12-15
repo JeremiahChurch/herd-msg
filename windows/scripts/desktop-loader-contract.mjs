@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {getMcpConfigForManifest, hasRequiredConfigMissing} from '@anthropic-ai/mcpb';
+
+const fixture=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
+const oldManifest=fixture.oldManifest;
+const newManifest=structuredClone(fixture.newManifest);
+newManifest.user_config.home.default=fixture.home+'/new';
+newManifest.user_config.session.default='desktop-contract-new';
+const options=(manifest,path,userConfig)=>({manifest,extensionPath:path,userConfig,systemDirs:{},pathSeparator:'\\'});
+const oldMissing=hasRequiredConfigMissing({manifest:oldManifest,userConfig:{}});
+const newMissing=hasRequiredConfigMissing({manifest:newManifest,userConfig:{}});
+const oldEmpty=await getMcpConfigForManifest(options(oldManifest,fixture.oldPath,{}));
+const oldConfigured=await getMcpConfigForManifest(options(oldManifest,fixture.oldPath,{distro:'Ubuntu',home:fixture.home+'/old',session:'desktop-contract-old'}));
+const newDefault=await getMcpConfigForManifest(options(newManifest,fixture.newPath,{}));
+assert.equal(oldMissing,true);
+assert.equal(oldEmpty,undefined);
+assert.equal(newMissing,false);
+assert(newDefault && oldConfigured);
+assert(!JSON.stringify(newDefault).includes('${'));
+assert(newDefault.args.includes(fixture.home+'/new'));
+assert(newDefault.args.includes('Ubuntu'));
+console.log(JSON.stringify({oldMissing,newMissing,oldSkipped:oldEmpty===undefined,oldConfigured,newDefault}));
