@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/JeremiahChurch/herd-msg/internal/policy"
 	"github.com/JeremiahChurch/herd-msg/internal/store"
@@ -71,6 +73,28 @@ func Publish(ctx context.Context, home string, q wire.Request) error {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+// MailboxIdle is how long an unused named mailbox stays reachable.
+const MailboxIdle = 7 * 24 * time.Hour
+
+// OpenMailboxes lists bindings for named Desktop mailboxes used recently. Every
+// use republishes the binding, so its file time records the last use.
+func OpenMailboxes(home string, now time.Time) []string {
+	entries, _ := os.ReadDir(filepath.Join(home, "binding-events"))
+	open := []string{}
+	for _, entry := range entries {
+		key, ok := strings.CutSuffix(entry.Name(), ".json")
+		info, err := entry.Info()
+		if !ok || err != nil || now.Sub(info.ModTime()) >= MailboxIdle {
+			continue
+		}
+		q, _, err := published(home, key)
+		if err == nil && q.Mode == "desktop" && q.Name == q.Session && strings.HasPrefix(q.Session, wire.MailboxPrefix) && key == wire.DesktopBinding(q.Session) {
+			open = append(open, key)
+		}
+	}
+	return open
 }
 func published(home, key string) (wire.Request, string, error) {
 	var q wire.Request

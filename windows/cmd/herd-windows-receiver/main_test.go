@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/JeremiahChurch/herd-msg/windows/internal/wire"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMCPProtocol(t *testing.T) {
@@ -102,6 +104,83 @@ func TestPublishedToolSchemasUseArraysForRequiredFields(t *testing.T) {
 			if _, ok := schema["required"].([]any); !ok {
 				t.Fatalf("%s: JSON Schema required must be an array, got %T", decoded["name"], schema["required"])
 			}
+		}
+	}
+}
+
+func TestDesktopCopiesShareOneBindingPerMailbox(t *testing.T) {
+	if wire.DesktopBinding("one") != wire.DesktopBinding("one") {
+		t.Fatal("two copies for one mailbox would compete for it")
+	}
+	if wire.DesktopBinding("one") == wire.DesktopBinding("two") {
+		t.Fatal("different mailboxes share a binding")
+	}
+}
+
+func TestClaimWaitsOnlyForAnotherOwner(t *testing.T) {
+	calls := 0
+	e := claim(context.Background(), time.Second, time.Millisecond, func() error {
+		calls++
+		if calls < 3 {
+			return errors.New(mailboxOwned)
+		}
+		return nil
+	})
+	if e != nil || calls != 3 {
+		t.Fatal(e, calls)
+	}
+	calls = 0
+	e = claim(context.Background(), time.Second, time.Millisecond, func() error { calls++; return errors.New("other failure") })
+	if e == nil || calls != 1 {
+		t.Fatal("unrelated failure was retried", calls)
+	}
+	if e = claim(context.Background(), 5*time.Millisecond, time.Millisecond, func() error { return errors.New(mailboxOwned) }); e == nil {
+		t.Fatal("claim ignored a live owner")
+	}
+}
+
+func TestMailboxNames(t *testing.T) {
+	a := &app{mode: "desktop", session: "windows-desktop-jc", name: "windows-claude"}
+	for name, want := range map[string]string{
+		"": "windows-desktop-jc", "windows-desktop-jc": "windows-desktop-jc", "desktop-jc": "windows-desktop-jc",
+		"lawsuit": "windows-lawsuit", " Windows-Lawsuit ": "windows-lawsuit", "operator": "windows-operator",
+	} {
+		if got, e := a.mailbox(name); e != nil || got != want {
+			t.Fatalf("%q: %q %v", name, got, e)
+		}
+	}
+	for _, name := range []string{"claude", "windows-", "two words", "a@b", "a|b", "../x", strings.Repeat("x", 41)} {
+		if got, e := a.mailbox(name); e == nil {
+			t.Fatalf("%q accepted as %q", name, got)
+		}
+	}
+	if _, e := (&app{mode: "code"}).mailbox("lawsuit"); e == nil {
+		t.Fatal("Code accepted a named mailbox")
+	}
+}
+
+func TestOnlyDesktopToolsOfferMailbox(t *testing.T) {
+	for mode, want := range map[string]int{"desktop": 7, "code": 0} {
+		raw, _ := json.Marshal(tools(mode))
+		if got := strings.Count(string(raw), `"mailbox":{`); got != want {
+			t.Fatalf("%s: %d tools offer a mailbox", mode, got)
+		}
+	}
+}
+
+func TestSessionNameFollowsTheLiveTitle(t *testing.T) {
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(dir, "sessions"), 0700)
+	write := func(file, session, name string) {
+		raw, _ := json.Marshal(map[string]string{"sessionId": session, "name": name})
+		os.WriteFile(filepath.Join(dir, "sessions", file), raw, 0600)
+	}
+	write("1.json", "one", "  Fix a|b\n@ home ")
+	write("2.json", "two", strings.Repeat("x", 201))
+	os.WriteFile(filepath.Join(dir, "sessions", "3.json"), []byte("{"), 0600)
+	for session, want := range map[string]string{"one": "Fix a b home", "two": "", "missing": ""} {
+		if got := sessionName(dir, session); got != want {
+			t.Fatalf("%s: %q", session, got)
 		}
 	}
 }

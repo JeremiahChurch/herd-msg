@@ -530,3 +530,92 @@ func TestClosedReceiverKeepsBrokerUntilOutboundCommitted(t *testing.T) {
 		t.Fatal("inactive broker kept running after outbound commit")
 	}
 }
+
+func TestNamedMailboxesStayOpenUntilUnused(t *testing.T) {
+	home := t.TempDir()
+	publish := func(session, name, mode, key string) string {
+		if e := Publish(ctx, home, wire.Request{Verb: "bind", Binding: key, Session: session, Name: name, Mode: mode, State: "idle"}); e != nil {
+			t.Fatal(e)
+		}
+		return key
+	}
+	recent := publish("windows-recent", "windows-recent", "desktop", wire.DesktopBinding("windows-recent"))
+	stale := publish("windows-stale", "windows-stale", "desktop", wire.DesktopBinding("windows-stale"))
+	publish("windows-desktop-jc", "windows-claude", "desktop", wire.DesktopBinding("windows-desktop-jc"))
+	publish("windows-old", "windows-old", "desktop", strings.Repeat("c", 64))
+	publish("conversation", "conversation", "code", strings.Repeat("d", 64))
+	past := time.Now().Add(-MailboxIdle - time.Minute)
+	if e := os.Chtimes(filepath.Join(home, "binding-events", stale+".json"), past, past); e != nil {
+		t.Fatal(e)
+	}
+	if open := OpenMailboxes(home, time.Now()); len(open) != 1 || open[0] != recent {
+		t.Fatal(open)
+	}
+	publish("windows-stale", "windows-stale", "desktop", stale)
+	if open := OpenMailboxes(home, time.Now()); len(open) != 2 {
+		t.Fatal("reused mailbox did not reopen", open)
+	}
+}
+
+func TestRepeatedBindRestoresPrunedMailbox(t *testing.T) {
+	s, _ := setup(t)
+	q := wire.Request{Verb: "bind", Binding: wire.DesktopBinding("windows-a"), Session: "windows-a", Name: "windows-a", Mode: "desktop", State: "idle"}
+	if e := Publish(ctx, s.home, q); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.Handle(ctx, q); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.B.Store.Update(ctx, func(d *store.Data) error { delete(d.Sessions, "windows-a"); return nil }); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.Handle(ctx, q); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.Handle(ctx, wire.Request{Verb: "current", Binding: q.Binding}); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestUnreadDesktopMailStaysQueuedUntilChecked(t *testing.T) {
+	s, key := setup(t)
+	bind(t, s, key, "desktop", "desktop", "idle")
+	first, second := send(t, s, "desktop"), send(t, s, "desktop")
+	if e := s.B.Dispatch(ctx, "desktop"); e != nil {
+		t.Fatal(e)
+	}
+	d, _, e := s.B.Data(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if m, e := d.Find(first.ID); e != nil || m.State != states.Queued {
+		t.Fatalf("unread mail started its expiry clock: %v %v", m.State, e)
+	}
+	w := next(t, s, key)
+	if w == nil || w.ID != first.ID {
+		t.Fatal("first check did not return the oldest mail", w)
+	}
+	if again := next(t, s, key); again == nil || again.ID != first.ID {
+		t.Fatal("unacknowledged mail was not offered again")
+	}
+	if _, e = s.Handle(ctx, wire.Request{Verb: "acknowledge", Binding: key, Attempt: w.Attempt}); e != nil {
+		t.Fatal(e)
+	}
+	// Confirmation must not wait for the broker's lookup backoff.
+	if w = next(t, s, key); w == nil || w.ID != second.ID {
+		t.Fatal("next mail was delayed after acknowledgment", w)
+	}
+}
+
+func TestCodeTitleChangeKeepsSession(t *testing.T) {
+	s, key := setup(t)
+	bind(t, s, key, "conversation", "code", "idle")
+	before, _, _ := s.B.Data(ctx)
+	if _, e := s.Handle(ctx, wire.Request{Verb: "name", Binding: key, Name: "New title"}); e != nil {
+		t.Fatal(e)
+	}
+	after, _, _ := s.B.Data(ctx)
+	if got := after.Sessions["conversation"]; got.Name != "New title" || got.Generation != before.Sessions["conversation"].Generation {
+		t.Fatal(got)
+	}
+}

@@ -1,8 +1,27 @@
 package wire
 
-import "encoding/json"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+)
 
 const MaxFrame = 1 << 20
+
+// Version is shared by the Windows receiver and the WSL bridge.
+const Version = "0.3.1"
+
+// MailboxPrefix starts every mailbox ID that a Desktop chat names for itself.
+const MailboxPrefix = "windows-"
+
+func Fingerprint(socket, token string) string {
+	sum := sha256.Sum256([]byte(socket + "\x00" + token))
+	return hex.EncodeToString(sum[:])
+}
+
+// DesktopBinding is the same for every process serving one mailbox. Claude runs
+// separate copies of an extension for Chat and for Code and Cowork sessions.
+func DesktopBinding(session string) string { return Fingerprint("desktop", session) }
 
 type Request struct {
 	Verb       string          `json:"verb"`
@@ -19,6 +38,13 @@ type Request struct {
 	Parent     string          `json:"parent,omitempty"`
 	Attempt    string          `json:"attempt,omitempty"`
 	Record     json.RawMessage `json:"record,omitempty"`
+}
+
+// Poll is one Code receiver check: mail awaiting transcript proof, or new mail.
+type Poll struct {
+	Current map[string]string `json:"current"`
+	Pending []Work            `json:"pending"`
+	Work    *Work             `json:"work"`
 }
 type Work struct {
 	Session    string `json:"session"`

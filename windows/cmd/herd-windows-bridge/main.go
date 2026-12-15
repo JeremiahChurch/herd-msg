@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -33,6 +34,11 @@ func run() error {
 	idleTimeout := fs.Duration("idle-timeout", 0, "exit an owned application broker after this idle interval")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		return err
+	}
+	// Claude Code on Windows runs hooks through Git Bash, which rewrites arguments
+	// that start with "/" into Windows paths. The plugin passes "~/" instead.
+	if rest, ok := strings.CutPrefix(*home, "~/"); ok {
+		*home = filepath.Join(os.Getenv("HOME"), rest)
 	}
 	if *home == "" || !filepath.IsAbs(*home) {
 		return errors.New("an absolute dedicated --home is required")
@@ -70,6 +76,17 @@ func run() error {
 			if err = bridge.Publish(ctx, *home, q); err != nil {
 				return err
 			}
+		}
+		if q.Verb == "poll" {
+			// The receiver holds stdin open for the whole wait. EOF means it exited.
+			waiting, gone := context.WithCancel(ctx)
+			defer gone()
+			ctx = waiting
+			go func() {
+				for scan.Scan() {
+				}
+				gone()
+			}()
 		}
 		r, e := receiverRPC(ctx, *home, q)
 		if e != nil {

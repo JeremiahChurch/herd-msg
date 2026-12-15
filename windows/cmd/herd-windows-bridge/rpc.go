@@ -14,6 +14,7 @@ import (
 	"github.com/JeremiahChurch/herd-msg/internal/broker"
 	"github.com/JeremiahChurch/herd-msg/internal/states"
 	"github.com/JeremiahChurch/herd-msg/internal/store"
+	"github.com/JeremiahChurch/herd-msg/windows/internal/bridge"
 	"github.com/JeremiahChurch/herd-msg/windows/internal/wire"
 )
 
@@ -34,6 +35,12 @@ func socketRPC(home string, q wire.Request) (wire.Response, error) {
 // Compatibility runs only after the existing bridge has validated the binding.
 // It uses the old authorized read/send/ack operations and never changes links.
 func receiverRPC(ctx context.Context, home string, q wire.Request) (wire.Response, error) {
+	switch q.Verb {
+	case "heartbeat":
+		return heartbeat(home, q)
+	case "poll":
+		return poll(ctx, home, q)
+	}
 	r, err := socketRPC(home, q)
 	if err != nil {
 		return r, err
@@ -82,6 +89,63 @@ func receiverRPC(ctx context.Context, home string, q wire.Request) (wire.Respons
 	current["linked_peers"], current["killed"] = fmt.Sprint(len(data.Data.Links)), fmt.Sprint(data.Config.Killed)
 	current["bridge_compatibility"] = "legacy"
 	return wire.Reply(current, nil), nil
+}
+
+// poll waits inside WSL for a Code session's mail, so an idle session costs one
+// Windows process launch per wait. ctx ends when the Windows side goes away;
+// asking for work after that would offer mail to nobody.
+func poll(ctx context.Context, home string, q wire.Request) (wire.Response, error) {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var p wire.Poll
+		ask := func(verb string, out any) (string, error) {
+			request := q
+			request.Verb = verb
+			r, err := socketRPC(home, request)
+			if err != nil || r.Error != "" {
+				return r.Error, err
+			}
+			return "", json.Unmarshal(r.Data, out)
+		}
+		if refusal, err := ask("current", &p.Current); err != nil || refusal != "" {
+			return wire.Response{Error: refusal}, err
+		}
+		if refusal, err := ask("pending", &p.Pending); err != nil || refusal != "" {
+			return wire.Response{Error: refusal}, err
+		}
+		if len(p.Pending) == 0 && p.Current["state"] == "idle" && ctx.Err() == nil {
+			var next struct {
+				Work *wire.Work `json:"work"`
+			}
+			if refusal, err := ask("next", &next); err != nil || refusal != "" {
+				return wire.Response{Error: refusal}, err
+			}
+			p.Work = next.Work
+		}
+		if p.Work != nil || len(p.Pending) > 0 || !time.Now().Before(deadline) || ctx.Err() != nil {
+			return wire.Reply(p, nil), nil
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// heartbeat keeps the caller's mailbox and every recently used named mailbox live
+// in one WSL call. A named mailbox's failure must not hide the caller's result.
+func heartbeat(home string, q wire.Request) (wire.Response, error) {
+	q.Verb = "current"
+	r, err := socketRPC(home, q)
+	if err != nil {
+		return r, err
+	}
+	for _, key := range bridge.OpenMailboxes(home, time.Now()) {
+		if key != q.Binding {
+			_, _ = socketRPC(home, wire.Request{Verb: "current", Binding: key})
+		}
+	}
+	return r, nil
 }
 
 func legacyReply(ctx context.Context, home string, q wire.Request) (json.RawMessage, error) {

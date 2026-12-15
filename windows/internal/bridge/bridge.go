@@ -39,6 +39,7 @@ type Service struct {
 	published map[string]string
 	journal   journal
 	home      string
+	checking  string // mailbox whose receiver is asking for mail now; guarded by mu
 }
 
 func New(home string) (*Service, error) {
@@ -108,6 +109,15 @@ func (s *Service) SessionState(_ context.Context, session store.Session) (broker
 	if !ok || b.Session != session.ID || time.Since(b.Seen) > 15*time.Second {
 		return broker.Availability{State: "offline", Reason: "Windows receiver heartbeat missing"}, nil
 	}
+	// Offering mail starts the broker's one-hour confirmation window, and closing
+	// the client ends it at once. Keep mail queued until its receiver asks for it.
+	if b.State == "idle" && s.checking != session.ID {
+		reason := "waiting for the session's receiver"
+		if b.Mode == "desktop" {
+			reason = "waiting for a Desktop chat to check this mailbox"
+		}
+		return broker.Availability{State: "live", Blocked: true, Reason: reason}, nil
+	}
 	return broker.Availability{State: "live", Blocked: b.State != "idle", Reason: b.State}, nil
 }
 func (s *Service) Inject(_ context.Context, _ store.Session, _ string, _ string) (broker.Result, error) {
@@ -174,12 +184,68 @@ func (s *Service) bind(ctx context.Context, q wire.Request) (any, error) {
 	return map[string]string{"session": q.Session}, nil
 }
 
+// admit offers the oldest queued mail to the receiver that is asking for it.
+func (s *Service) admit(ctx context.Context, session string) error {
+	s.mu.Lock()
+	s.checking = session
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.checking = ""
+		s.mu.Unlock()
+	}()
+	deadline := time.Now().Add(time.Second)
+	for tries := 0; ; tries++ {
+		data, _, err := s.B.Data(ctx)
+		if err != nil {
+			return err
+		}
+		queued, moving := false, false
+		for _, m := range data.Messages {
+			if m.Recipient != session {
+				continue
+			}
+			if m.State == states.Indeterminate {
+				return nil
+			}
+			queued = queued || m.State == states.Queued
+			moving = moving || m.State == states.Claimed || m.State == states.Injecting
+		}
+		// Requests are serialized, so do not linger over mail that policy is holding.
+		if (!queued && !moving) || (!moving && tries >= 3) || time.Now().After(deadline) {
+			return nil
+		}
+		if state := data.Sessions[session].State; state != "live" {
+			err = s.B.RefreshAvailability(ctx)
+		}
+		if err == nil {
+			err = s.B.Dispatch(ctx, session)
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// confirm settles proven mail now. Otherwise the broker's lookup
+// backoff delays the next message. If this fails, that lookup still settles it.
+func (s *Service) confirm(ctx context.Context, attempts ...store.Attempt) {
+	for _, a := range attempts {
+		_ = s.B.Finish(ctx, a, broker.Result{Outcome: broker.Accepted}, nil)
+	}
+}
+
 // Handle exposes client operations only. Link grants and release remain operator operations.
 // Requests are serialized separately by the server; never hold mu while calling broker code.
 func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 	if q.Verb == "health" {
 		_, c, err := s.B.Data(ctx)
-		return map[string]any{"ready": err == nil, "protocol": 1, "machine": c.Machine}, err
+		return map[string]any{"ready": err == nil, "protocol": 1, "machine": c.Machine, "version": wire.Version}, err
 	}
 	event, digest, eventErr := published(s.home, q.Binding)
 	if eventErr != nil && !errors.Is(eventErr, os.ErrNotExist) {
@@ -189,7 +255,8 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 		s.mu.Lock()
 		applied := s.published[q.Binding]
 		s.mu.Unlock()
-		if digest != applied {
+		// A repeated bind also restores a session the broker has since pruned.
+		if digest != applied || q.Verb == "bind" {
 			if _, err := s.bind(ctx, event); err != nil {
 				return nil, err
 			}
@@ -241,7 +308,23 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 				}
 			}
 		}
-		return map[string]string{"session": bound.Session, "state": bound.State, "generation": session.Generation, "transcript": bound.Transcript, "machine": config.Machine, "address": bound.Session + "@" + config.Machine, "pending": fmt.Sprint(pending), "held": fmt.Sprint(held), "linked_peers": fmt.Sprint(len(data.Links)), "killed": fmt.Sprint(config.Killed)}, nil
+		return map[string]string{"session": bound.Session, "name": session.Name, "state": bound.State, "generation": session.Generation, "transcript": bound.Transcript, "machine": config.Machine, "address": bound.Session + "@" + config.Machine, "pending": fmt.Sprint(pending), "held": fmt.Sprint(held), "linked_peers": fmt.Sprint(len(data.Links)), "bridge_version": wire.Version, "killed": fmt.Sprint(config.Killed)}, nil
+	case "name":
+		// A title changes during a conversation; its identity and mail do not.
+		if err := policy.Identity(q.Name); err != nil {
+			return nil, err
+		}
+		if bound.Mode != "code" {
+			return nil, errors.New("only a Claude Code session follows its title")
+		}
+		return map[string]string{"name": q.Name}, s.B.Store.Update(ctx, func(d *store.Data) error {
+			current := d.Sessions[bound.Session]
+			if current.Generation == session.Generation {
+				current.Name = q.Name
+				d.Sessions[bound.Session] = current
+			}
+			return nil
+		})
 	case "peers":
 		type peer struct{ ID, Name, Machine, State, Harness string }
 		peers := []peer{}
@@ -278,10 +361,12 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 			parent, _ := data.Find(q.Parent)
 			s.mu.Lock()
 			previous := map[string]json.RawMessage{}
+			answered := []store.Attempt{}
 			for _, a := range parent.Attempts {
 				issue, ok := s.journal.Issued[a.ID]
 				if ok && issue.Desktop && issue.Session == bound.Session {
 					previous[a.ID] = s.journal.Receipts[a.ID]
+					answered = append(answered, a)
 					s.journal.Receipts[a.ID] = json.RawMessage(`"desktop acknowledged retrieval"`)
 				}
 			}
@@ -299,6 +384,7 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 			if err != nil {
 				return nil, errors.New("reply accepted but retrieval acknowledgment was not saved; retry the same request ID")
 			}
+			s.confirm(ctx, answered...)
 		}
 		return receipt, nil
 	case "read":
@@ -323,6 +409,13 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 		if q.Verb == "next" && bound.Mode != "code" {
 			return nil, errors.New("Desktop has no automatic inbox channel")
 		}
+		if err = s.admit(ctx, bound.Session); err == nil {
+			data, config, err = s.B.Data(ctx)
+		}
+		if err != nil {
+			return nil, err
+		}
+		session = data.Sessions[bound.Session]
 		messages := []*store.Message{}
 		for _, m := range data.Messages {
 			if m.Recipient == bound.Session && deliverable(m, config, time.Now()) {
@@ -364,7 +457,7 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, m := range data.Messages {
-			if m.Recipient != bound.Session {
+			if m.Recipient != bound.Session || states.Terminal(m.State) {
 				continue
 			}
 			for _, a := range m.Attempts {
@@ -434,6 +527,9 @@ func (s *Service) Handle(ctx context.Context, q wire.Request) (any, error) {
 			delete(s.journal.Receipts, q.Attempt)
 		}
 		s.mu.Unlock()
+		if err == nil {
+			s.confirm(ctx, *attempt)
+		}
 		return map[string]bool{"recorded": err == nil}, err
 	default:
 		return nil, fmt.Errorf("unsupported client operation %q", q.Verb)
