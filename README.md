@@ -61,6 +61,11 @@ herd-msg peers --json                       # find a session ID or name
 herd-msg send reviewer -- 'PR 12 is ready for review'
 ```
 
+For native Windows Claude Code and Claude Desktop, see the separate
+[Windows receiver module](windows/README.md) and its
+[setup instructions](windows/docs/windows-setup.md). Desktop and Duet use explicit
+mailbox tool calls to receive work and reply; the extension cannot wake an idle chat.
+
 The rest of this README is the operator reference.
 
 ## Reference
