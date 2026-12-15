@@ -26,6 +26,6 @@ Unread mail stays queued until a chat checks that mailbox, including while Claud
 
 If it still disconnects, say **still disconnected**. The receiver log can be read directly without asking you to inspect it.
 
-Claude runs one copy of the extension for Code and Cowork sessions and another for Chat. Version 0.2.2 gave each copy its own private binding, so the bridge refused the second copy with "another Windows receiver owns this conversation". In 0.2.3 all copies for one mailbox share a binding. Right after the update the first start can take up to 20 seconds while the old copy's claim lapses.
+Claude runs one copy of the extension for Code and Cowork sessions and another for Chat. Version 0.2.2 gave each copy its own private binding, so the bridge refused the second copy with "another Windows receiver owns this conversation". In 0.3.1 all copies for one mailbox share a binding. Right after the update the first start can take up to 20 seconds while the old copy's claim lapses.
 
 Desktop still retrieves messages through explicit tool calls. Chats without a name share one application mailbox. Incoming remote messages require operator release while auto-run is off.

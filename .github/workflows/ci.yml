@@ -25,3 +25,29 @@ jobs:
         env:
           CGO_ENABLED: '1'
         run: go test -race ./internal/broker/... ./internal/store/... ./internal/drivers/...
+
+  test-windows-receiver:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+        env:
+          CGO_ENABLED: '1'
+      - name: build Linux bridge
+        run: go build -trimpath -o /tmp/herd-windows-bridge ./cmd/herd-windows-bridge
+        env:
+          CGO_ENABLED: '0'
+      - name: build Windows receiver
+        run: go build -trimpath -o /tmp/herd-windows-receiver.exe ./cmd/herd-windows-receiver
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64

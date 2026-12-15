@@ -50,7 +50,7 @@ func (a *app) call(ctx context.Context, q wire.Request) (json.RawMessage, error)
 // mailboxOwned matches the bridge's refusal while another binding is still fresh.
 const mailboxOwned = "another Windows receiver owns this conversation"
 
-// claim binds the Desktop mailbox. A receiver from before 0.2.3 has a private
+// claim binds the Desktop mailbox. A receiver from before 0.3.1 has a private
 // binding, so wait for its 15-second heartbeat lease to lapse during an upgrade.
 func claim(ctx context.Context, wait, interval time.Duration, bind func() error) error {
 	deadline := time.Now().Add(wait)
