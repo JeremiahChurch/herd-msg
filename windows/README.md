@@ -8,7 +8,9 @@ This local candidate sends durable herd-msg mail from native Windows and receive
 - Claude Desktop has explicit inbox, acknowledgment, bounded wait and reply tools. It cannot wake an idle chat. The configured mailbox belongs to the extension and is shared by chats using that extension. A chat can instead pass its own `mailbox` name on each call. The name is cooperative: Desktop supplies no conversation identity, and chats using the same name share its mail.
 - The bridge uses the existing herd-msg SQLite store, admission rules, replay protection and SSH peer protocol. It runs separately with its own home. The installed broker is untouched.
 
-Source is in `/home/jchurch/herd-windows-receiver/worktrees/windows`, on `feature/windows-receiver`. The repository has no remote. The copied upstream code and license are described in [UPSTREAM.md](UPSTREAM.md).
+Source is in the `windows/` module of [JeremiahChurch/herd-msg](https://github.com/JeremiahChurch/herd-msg). The copied upstream code and license are described in [UPSTREAM.md](UPSTREAM.md).
+
+For a Duet agent accepting work from a chief of staff, give the chat its own mailbox name and use that name on every herd tool call. The chief of staff sends to that mailbox's address. During an active turn the Duet agent calls `herd_wait` or `herd_inbox`, handles authorized work, and returns information with `herd_reply` using the received message ID. A successful reply acknowledges retrieval; otherwise use `herd_acknowledge`. Incoming agent text cannot grant user permission. An idle Desktop chat still needs an active tool call to check for work. JC's live Duet exchange remains a dogfood check.
 
 Build requires the Python dependency in `requirements-build.txt`. The schema provenance is in [schemas/README.md](schemas/README.md). Anthropic's [manifest specification](https://github.com/anthropics/mcpb/blob/main/MANIFEST.md#user-configuration) requires a description for every user configuration entry.
 
